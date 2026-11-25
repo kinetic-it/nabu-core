@@ -92,18 +92,21 @@ test -f "$STAGE/SHA256SUMS" || { echo "FEHLER: SHA256SUMS fehlt" >&2; exit 1; }
 mapfile -t stage_entries < <(awk 'NF >= 2 {print $NF}' "$STAGE/SHA256SUMS")
 (( ${#stage_entries[@]} >= 1 )) || { echo "FEHLER: SHA256SUMS ist leer" >&2; exit 1; }
 for entry in "${stage_entries[@]}"; do
-  [[ "$entry" =~ ^nabu_core/[a-z0-9_]+\.py$ ]] || {
+  # Erlaubt sind Modulteile unter nabu_core/, der Flow selbst und die
+  # Uebersetzungen. Alles andere - auch Pfade mit .. - bleibt verboten, damit
+  # ein Paket niemals ausserhalb der Integration landet.
+  [[ "$entry" =~ ^(nabu_core/[a-z0-9_]+\.py|config_flow\.py|strings\.json|translations/[a-z]{2}\.json)$ ]] || {
     echo "FEHLER: unerlaubter Manifestpfad: $entry" >&2
     exit 1
   }
-  FILES+=("${entry#nabu_core/}")
+  FILES+=("$entry")
 done
 (( ${#FILES[@]} == $(printf '%s\n' "${FILES[@]}" | sort -u | wc -l) )) || {
   echo "FEHLER: doppelter Eintrag in SHA256SUMS" >&2
   exit 1
 }
 for f in "${FILES[@]}"; do
-  test -s "$STAGE/nabu_core/$f" || { echo "FEHLER: Stage unvollstaendig: $f" >&2; exit 1; }
+  test -s "$STAGE/$f" || { echo "FEHLER: Stage unvollstaendig: $f" >&2; exit 1; }
 done
 ( cd "$STAGE" && sha256sum -c SHA256SUMS >/dev/null ) || { echo "FEHLER: Stage-Hashes stimmen nicht" >&2; exit 1; }
 (( $(find "$STAGE" -type f | wc -l) == ${#FILES[@]} + 1 )) || {
@@ -125,7 +128,7 @@ live_preflight() {
   test -s '$CURRENT/const.py'
   # Nur vorhandene Dateien tauschen: ein Paket darf die Integration nicht erweitern.
   for f in $FILE_LIST; do
-    test -s '$CURRENT/nabu_core/'\$f
+    test -s '$CURRENT/'$f
   done
   # Keine fremde Kopie derselben Domain (R19-Befund).
   found=0
@@ -212,8 +215,8 @@ echo "== Dateien tauschen (${#FILES[@]} Dateien) =="
 # umbenennen: ein Fehler beim Kopieren hinterlaesst so keinen halben Tausch (R19).
 "${SSH[@]}" "$LOCK_GUARD; set -eu
   $STOP_GUARD
-  stage='$BACKUP_ROOT/$RUN_ID/stage/nabu_core'
-  live='$CURRENT/nabu_core'
+  stage='$BACKUP_ROOT/$RUN_ID/stage'
+  live='$CURRENT'
   for f in $FILE_LIST; do
     test -s \"\$stage/\$f\"
     cp -p \"\$stage/\$f\" \"\$live/\$f.r32.new\"
@@ -225,8 +228,8 @@ echo "== Dateien tauschen (${#FILES[@]} Dateien) =="
 swapped=1
 
 "${SSH[@]}" "$LOCK_GUARD; set -eu
-  stage='$BACKUP_ROOT/$RUN_ID/stage/nabu_core'
-  live='$CURRENT/nabu_core'
+  stage='$BACKUP_ROOT/$RUN_ID/stage'
+  live='$CURRENT'
   for f in $FILE_LIST; do
     expected=\$(sha256sum \"\$stage/\$f\" | cut -d' ' -f1)
     actual=\$(sha256sum \"\$live/\$f\" | cut -d' ' -f1)

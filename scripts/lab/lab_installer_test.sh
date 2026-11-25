@@ -30,6 +30,8 @@ prepare_root() {
     printf '{"name":"Kinetic Voice Router"}\n' > strings.json
     mkdir -p translations voice_router
     for i in 1 2; do printf 'tr %s\n' "$i" > "translations/de_$i.json"; done
+    printf '{"de":true}\n' > translations/de.json
+    printf '{"en":true}\n' > translations/en.json
     for i in 1 2 3 4; do printf 'vr %s\n' "$i" > "voice_router/mod_$i.py"; done
     for name in __init__ alarm_engine alarm_session alarm_store dispatch ha_services player scheduler \
                 voice_alarm conversation_router intent_parser slots timeparse; do
@@ -208,6 +210,46 @@ check "Settle-Nachweis protokolliert" grep -q "$runid settled" "$ROOT/config/bac
 rc=$(run_settle "$ROOT" "$runid")
 expect "wiederholtes Settle (0)" "$rc" "0"
 check "Lock bleibt frei" test ! -d "$ROOT/config/backups/nabu-stage-a.lock"
+
+echo
+echo "== Fall I: Paket mit config_flow.py, strings.json und Uebersetzung ==="
+ROOT="$LAB_BASE/i"; prepare_root "$ROOT"
+STAGEFLOW="$LAB_BASE/stageflow"
+rm -rf "$STAGEFLOW"; mkdir -p "$STAGEFLOW/translations"
+printf 'geaenderter Flow\n' > "$STAGEFLOW/config_flow.py"
+printf '{"de":"neu"}\n' > "$STAGEFLOW/translations/de.json"
+printf '{"name":"neu"}\n' > "$STAGEFLOW/strings.json"
+( cd "$STAGEFLOW" && sha256sum config_flow.py strings.json translations/de.json > SHA256SUMS )
+rc=$(run_case "$ROOT" "$INSTALLER" "$STAGEFLOW")
+expect "Exitcode (10)" "$rc" "10"
+check "config_flow.py getauscht" cmp -s "$ROOT/$CURRENT_REL/config_flow.py" "$STAGEFLOW/config_flow.py"
+check "Uebersetzung getauscht" cmp -s "$ROOT/$CURRENT_REL/translations/de.json" "$STAGEFLOW/translations/de.json"
+check "strings.json getauscht" cmp -s "$ROOT/$CURRENT_REL/strings.json" "$STAGEFLOW/strings.json"
+check "andere Uebersetzung unberuehrt" bash -c "grep -qx 'tr 1' '$ROOT/$CURRENT_REL/translations/de_1.json'"
+check "Dateizahl weiterhin 42" test "$(find "$ROOT/$CURRENT_REL" -type f | wc -l)" -eq 42
+
+echo
+echo "== Fall J: Pfad ausserhalb der Allowlist (voice_router/) ==="
+ROOT="$LAB_BASE/j"; prepare_root "$ROOT"
+STAGEDEEP="$LAB_BASE/stagedeep"
+rm -rf "$STAGEDEEP"; mkdir -p "$STAGEDEEP/voice_router"
+printf 'angriff\n' > "$STAGEDEEP/voice_router/mod_1.py"
+( cd "$STAGEDEEP" && sha256sum voice_router/mod_1.py > SHA256SUMS )
+rc=$(run_case "$ROOT" "$INSTALLER" "$STAGEDEEP")
+expect "Exitcode (1 = abgelehnt)" "$rc" "1"
+check "Meldung nennt den Pfad" grep -q "unerlaubter Manifestpfad" "$ROOT/install.log"
+check "nichts getauscht" bash -c "grep -qx 'vr 1' '$ROOT/$CURRENT_REL/voice_router/mod_1.py'"
+
+echo
+echo "== Fall K: Pfadausbruch mit .. ==="
+ROOT="$LAB_BASE/k"; prepare_root "$ROOT"
+STAGEESC="$LAB_BASE/stageesc"
+rm -rf "$STAGEESC"; mkdir -p "$STAGEESC"
+printf 'angriff\n' > "$STAGEESC/evil.py"
+( cd "$STAGEESC" && printf '%s  translations/../../evil.py\n' "$(sha256sum evil.py | cut -d' ' -f1)" > SHA256SUMS )
+rc=$(run_case "$ROOT" "$INSTALLER" "$STAGEESC")
+expect "Exitcode (1 = abgelehnt)" "$rc" "1"
+check "Meldung nennt den Pfad" grep -q "unerlaubter Manifestpfad" "$ROOT/install.log"
 
 echo
 echo "ERGEBNIS: $PASS bestanden, $FAIL fehlgeschlagen"
