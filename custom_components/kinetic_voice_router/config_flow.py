@@ -25,6 +25,7 @@ explicit cancel entry.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -92,6 +93,11 @@ CONF_ALARM_RING_SECONDS = "alarm_ring_seconds"
 CONF_ALARM_VOLUME = "alarm_volume"
 CONF_ALARM_MEDIA = "alarm_media"
 CONF_ALARM_MEDIA_TYPE = "alarm_media_type"
+CONF_ALARM_CYCLE_ON = "alarm_cycle_on"
+CONF_ALARM_CYCLE_OFF = "alarm_cycle_off"
+# Der Pegelzyklus ist die alte Pausenquelle: er schreibt 0.0, was am Echo 2 die
+# Wiedergabe beendet. Liegt die Pause in der Audiodatei, gehoeren beide Werte auf 0.
+_CYCLE_MAX = 300.0
 CONF_ALARM_TARGETS = "alarm_targets"
 
 _RING_SECONDS_MIN = 10
@@ -401,6 +407,43 @@ class KineticVoiceRouterOptionsFlow(OptionsFlow):
 
     # --- Nabu-Alarme --------------------------------------------------------------------
 
+    def _cycle_values(self, user_input: Mapping[str, Any]) -> tuple[float, float]:
+        """Lies beide Zykluswerte; ein fehlendes Feld behaelt seinen bisherigen Wert.
+
+        Das Formular schickt nur, was der Nutzer sieht. Wer den Wecker bearbeitet,
+        ohne die Zyklusfelder anzufassen, darf die vorhandenen Werte nicht verlieren -
+        ein Options-Eintrag ersetzt immer das ganze Woerterbuch.
+        """
+        current = self.config_entry.options
+
+        def _read(key: str) -> float:
+            raw = user_input.get(key)
+            if raw is None:
+                raw = current.get(key, 0)
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                # Kein Zahlenwert: der Fehler wird unten gemeldet, nicht verschluckt.
+                return math.nan
+
+        return _read(CONF_ALARM_CYCLE_ON), _read(CONF_ALARM_CYCLE_OFF)
+
+    @staticmethod
+    def _cycle_error(cycle_on: float, cycle_off: float) -> str | None:
+        """Pruefe die Kombination, bevor sie gespeichert wird.
+
+        Der Adapter lehnt ``cycle_off`` ohne ``cycle_on`` ab (ValueError beim Start),
+        weil die Pause ohne Ton keinen Anfang haette. Ein negatives oder unlesbares
+        Feld wuerde den Wecker beim naechsten Reload zerstoeren.
+        """
+        if not math.isfinite(cycle_on) or not math.isfinite(cycle_off):
+            return "cycle_not_a_number"
+        if not (0 <= cycle_on <= _CYCLE_MAX) or not (0 <= cycle_off <= _CYCLE_MAX):
+            return "cycle_out_of_range"
+        if cycle_off > 0 and cycle_on == 0:
+            return "cycle_off_without_on"
+        return None
+
     async def async_step_alarms(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Edit the alarm options that no other step exposes.
 
@@ -442,7 +485,14 @@ class KineticVoiceRouterOptionsFlow(OptionsFlow):
                 media_type = user_input.get(CONF_ALARM_MEDIA_TYPE)
                 if isinstance(media_type, str) and media_type.strip():
                     updates[CONF_ALARM_MEDIA_TYPE] = media_type.strip()
-                return self.async_create_entry(title="", data=self._options_with(**updates))
+                cycle_on, cycle_off = self._cycle_values(user_input)
+                cycle_error = self._cycle_error(cycle_on, cycle_off)
+                if cycle_error is not None:
+                    errors["base"] = cycle_error
+                else:
+                    updates[CONF_ALARM_CYCLE_ON] = cycle_on
+                    updates[CONF_ALARM_CYCLE_OFF] = cycle_off
+                    return self.async_create_entry(title="", data=self._options_with(**updates))
 
         return self.async_show_form(
             step_id="alarms",
@@ -491,6 +541,30 @@ class KineticVoiceRouterOptionsFlow(OptionsFlow):
                         CONF_ALARM_MEDIA_TYPE,
                         default=options.get(CONF_ALARM_MEDIA_TYPE) or "",
                     ): selector.TextSelector(),
+                    vol.Optional(
+                        CONF_ALARM_CYCLE_ON,
+                        default=options.get(CONF_ALARM_CYCLE_ON, 0),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=0,
+                            max=_CYCLE_MAX,
+                            step=1,
+                            unit_of_measurement="s",
+                            mode=selector.NumberSelectorMode.BOX,
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_ALARM_CYCLE_OFF,
+                        default=options.get(CONF_ALARM_CYCLE_OFF, 0),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=0,
+                            max=_CYCLE_MAX,
+                            step=1,
+                            unit_of_measurement="s",
+                            mode=selector.NumberSelectorMode.BOX,
+                        )
+                    ),
                 }
             ),
             errors=errors,

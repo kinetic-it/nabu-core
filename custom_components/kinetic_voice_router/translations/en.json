@@ -227,7 +227,9 @@
           "alarm_ring_seconds": "Ring duration",
           "alarm_volume": "Alarm volume",
           "alarm_media": "Alarm media",
-          "alarm_media_type": "Media type"
+          "alarm_media_type": "Media type",
+          "alarm_cycle_on": "Tone length per cycle",
+          "alarm_cycle_off": "Silence length per cycle"
         },
         "data_description": {
           "alarm_satellite": "Enables speech interruption, snooze and the bounded ring duration. Leave empty to disable the session path.",
@@ -235,7 +237,9 @@
           "alarm_ring_seconds": "10 to 900 seconds.",
           "alarm_volume": "0.0 to 1.0.",
           "alarm_media": "For example media-source://media_source/local/alarm.wav",
-          "alarm_media_type": "For example audio/wav or music."
+          "alarm_media_type": "For example audio/wav or music.",
+          "alarm_cycle_on": "Legacy volume cycle only: seconds of tone before the volume drops. 0 disables the cycle, together with the pause.",
+          "alarm_cycle_off": "Legacy volume cycle only: seconds of silence at volume 0. 0 disables the pause. When the pause is already inside the audio file, both values must be 0."
         },
         "submit": "Save alarm options"
       }
@@ -252,7 +256,10 @@
       "asm_full": "The speech memory is full. Delete entries first.",
       "asm_unknown_entry": "This entry no longer exists.",
       "asm_read_only": "The stored dictionary is locked because it could not be read. Reset it first.",
-      "music_not_a_target": "The music player must be an allowlisted alarm target."
+      "music_not_a_target": "The music player must be an allowlisted alarm target.",
+      "cycle_out_of_range": "Both cycle values must be between 0 and 300 seconds.",
+      "cycle_off_without_on": "A pause without a tone length is not possible: set a tone length first, or leave both at 0.",
+      "cycle_not_a_number": "Both cycle values must be numbers in seconds."
     },
     "abort": {
       "alarms_not_configured": "No alarm services are configured for this entry."

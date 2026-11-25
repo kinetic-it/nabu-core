@@ -227,7 +227,9 @@
           "alarm_ring_seconds": "Klingeldauer",
           "alarm_volume": "Wecklautstärke",
           "alarm_media": "Alarmdatei",
-          "alarm_media_type": "Medientyp"
+          "alarm_media_type": "Medientyp",
+          "alarm_cycle_on": "Klingeldauer je Zyklus",
+          "alarm_cycle_off": "Pausendauer je Zyklus"
         },
         "data_description": {
           "alarm_satellite": "Aktiviert Sprachunterbrechung, Snooze und die begrenzte Klingeldauer. Leer lassen schaltet den Session-Pfad ab.",
@@ -235,7 +237,9 @@
           "alarm_ring_seconds": "10 bis 900 Sekunden.",
           "alarm_volume": "0,0 bis 1,0.",
           "alarm_media": "Zum Beispiel media-source://media_source/local/wecker.wav",
-          "alarm_media_type": "Zum Beispiel audio/wav oder music."
+          "alarm_media_type": "Zum Beispiel audio/wav oder music.",
+          "alarm_cycle_on": "Nur für den alten Pegelzyklus: Sekunden mit Ton, danach wird die Lautstärke abgesenkt. 0 schaltet den Zyklus ab, zusammen mit der Pause.",
+          "alarm_cycle_off": "Nur für den alten Pegelzyklus: Sekunden Pause über Lautstärke 0. 0 schaltet die Pause ab. Liegt die Pause schon in der Audiodatei, müssen beide Werte 0 sein."
         },
         "submit": "Wecker speichern"
       }
@@ -252,7 +256,10 @@
       "asm_full": "Das Sprachwörterbuch ist voll. Lösche zuerst Einträge.",
       "asm_unknown_entry": "Diesen Eintrag gibt es nicht mehr.",
       "asm_read_only": "Das gespeicherte Wörterbuch ist gesperrt, weil es nicht gelesen werden konnte. Setze es zuerst zurück.",
-      "music_not_a_target": "Der Musik-Player muss ein erlaubtes Weckerziel sein."
+      "music_not_a_target": "Der Musik-Player muss ein erlaubtes Weckerziel sein.",
+      "cycle_out_of_range": "Die Zykluswerte müssen zwischen 0 und 300 Sekunden liegen.",
+      "cycle_off_without_on": "Eine Pause ohne Klingeldauer ist nicht möglich: erst Klingeldauer setzen oder beide Werte auf 0 lassen.",
+      "cycle_not_a_number": "Die Zykluswerte müssen Zahlen in Sekunden sein."
     },
     "abort": {
       "alarms_not_configured": "Für diesen Eintrag sind keine Wecker-Dienste eingerichtet."
