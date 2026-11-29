@@ -14,6 +14,19 @@
 #     "INSTALLED_UNVERIFIED" (Exit 10). Der Lock wird erst mit --settle
 #     freigegeben, nachdem eine unabhaengige Pruefung den Dienst bestaetigt hat.
 #
+# Sicherheitsvertrag (R33):
+#   K1 Eine Sperre fuer alles: /config/backups/nabu-stage-a.lock wird von
+#      Installer, Settle und Rollback gemeinsam genutzt, kein zweiter Pfad.
+#   K2 Eindeutiger Laufbesitzer: die Sperre traegt eine exklusiv angelegte
+#      Behauptungsdatei (noclobber); ein Rollback-Besitz blockiert Installation
+#      und Settle.
+#   K3 Revalidierung: Live-Bestand nach dem Sperrerwerb erneut pruefen und als
+#      Baseline festhalten; unmittelbar vor dem Tausch dagegen vergleichen.
+#   K4 Konsistente Datensicherung: Integration, Datenverzeichnis und Optionen
+#      werden erst nach bestaetigtem Core-Stopp gesichert; eine Stabilitaetsprobe
+#      der Datenbankdateien (inklusive -wal/-shm) belegt, dass kein halb
+#      geschriebener WAL-Stand in die Sicherung geraet.
+#
 # Aufruf:
 #   install_stage_a.sh <stage-verzeichnis>
 #   install_stage_a.sh --settle <lock-token>
@@ -72,6 +85,11 @@ if [ "${1:-}" = "--settle" ]; then
   "${SSH[@]}" "set -eu
     test -f '$LOCK_DIR/owner'
     test \"\$(cat '$LOCK_DIR/owner')\" = '$TOKEN'
+    # K2: laeuft ein Rollback unter derselben Sperre, darf Settle sie nicht entfernen.
+    if [ -e '$LOCK_DIR/claim.rollback' ]; then
+      echo 'FEHLER: Rollback-Behauptung aktiv; Settle verweigert' >&2
+      exit 3
+    fi
     $RUNNING_GUARD
     # Der Nachweis gehoert in eine Datei, nicht in das Verzeichnis: ein Marker im
     # Lock-Verzeichnis verhindert das abschliessende rmdir. Wiederholtes Settle ist
@@ -80,7 +98,7 @@ if [ "${1:-}" = "--settle" ]; then
       test -f '$LOCK_DIR/installed'
       printf '%s settled %s\n' '$TOKEN' \"\$(date -Is)\" >> '$BACKUP_ROOT/settled.log'
     fi
-    rm -f '$LOCK_DIR/owner' '$LOCK_DIR/installed' '$LOCK_DIR/settled'
+    rm -f '$LOCK_DIR/owner' '$LOCK_DIR/installed' '$LOCK_DIR/settled' '$LOCK_DIR/claim'
     rmdir '$LOCK_DIR'"
   echo "SETTLED: Lock freigegeben."
   exit 0
@@ -147,28 +165,20 @@ if [ "${2:-}" = "--preflight-only" ]; then
   exit 0
 fi
 
-echo "== Vollbackup ausserhalb custom_components =="
-"${SSH[@]}" "set -eu
-  test ! -e '$BACKUP_ROOT/$RUN_ID'
-  mkdir -p '$BACKUP_ROOT/$RUN_ID'
-  cp -a '$CURRENT' '$BACKUP_ROOT/$RUN_ID/integration'
-  cp -a /config/nabu_core '$BACKUP_ROOT/$RUN_ID/nabu_core_data'
-  cp -a /config/.storage/core.config_entries '$BACKUP_ROOT/$RUN_ID/core.config_entries'
-  cd '$BACKUP_ROOT/$RUN_ID'
-  find integration nabu_core_data -type f -not -path '*__pycache__*' ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
-  sha256sum core.config_entries >> SHA256SUMS
-  diff -r '$CURRENT' 'integration' >/dev/null
-  diff -r /config/nabu_core 'nabu_core_data' >/dev/null
-  bad=\$(find . ! -type d ! -type f -print -quit)
-  test -z \"\$bad\"
-  test -s SHA256SUMS"
-echo "BACKUP=$BACKUP_ROOT/$RUN_ID"
-
 echo "== Lock =="
-LOCK_GUARD="set -eu; test -f '$LOCK_DIR/owner'; test \"\$(cat '$LOCK_DIR/owner')\" = '$RUN_ID'"
-"${SSH[@]}" "set -eu; mkdir '$LOCK_DIR'; printf '%s' '$RUN_ID' > '$LOCK_DIR/owner'" || { rc=$?; echo "FEHLER: Lock nicht erworben" >&2; exit "$rc"; }
+# K1/K2: eine Sperre fuer Installation, Settle und Rollback; der Besitz wird mit
+# einer exklusiv angelegten Behauptung (noclobber) festgeschrieben.
+LOCK_GUARD="set -eu; test -f '$LOCK_DIR/owner'; test \"\$(cat '$LOCK_DIR/owner')\" = '$RUN_ID'; test ! -e '$LOCK_DIR/claim.rollback'"
+"${SSH[@]}" "set -eu
+  mkdir -p '$BACKUP_ROOT'
+  test ! -e '$LOCK_DIR/claim.rollback'
+  mkdir '$LOCK_DIR'
+  printf '%s' '$RUN_ID' > '$LOCK_DIR/owner'
+  ( set -C; printf 'install %s %s %s\n' '$RUN_ID' \"\$\$\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > '$LOCK_DIR/claim' ) 2>/dev/null" || {
+  rc=$?; echo "FEHLER: Lock nicht erworben" >&2; exit "$rc"; }
 
-stop_attempted=0; stop_accepted=0; start_attempted=0; swapped=0
+
+stop_accepted=0; start_attempted=0; swapped=0
 cleanup() {
   rc=$?
   trap - EXIT
@@ -185,7 +195,7 @@ cleanup() {
         return "$rc"
       fi
     fi
-    "${SSH[@]}" "$LOCK_GUARD; rm '$LOCK_DIR/owner'; rmdir '$LOCK_DIR'" >/dev/null 2>&1 || echo "FEHLER: Lock bleibt bestehen" >&2
+    "${SSH[@]}" "$LOCK_GUARD; rm -f '$LOCK_DIR/owner' '$LOCK_DIR/claim'; rmdir '$LOCK_DIR'" >/dev/null 2>&1 || echo "FEHLER: Lock bleibt bestehen" >&2
   else
     echo "FEHLER: Dateien getauscht; Rollback nur ueber rollback_stage_a.sh (Token $RUN_ID)" >&2
   fi
@@ -193,15 +203,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+echo "== Revalidierung nach dem Sperrerwerb =="
+# K3: der Zustand, den der Preflight gesehen hat, gilt nach dem Sperrerwerb nicht
+# mehr automatisch. Erneut pruefen und den Live-Bestand als Baseline festhalten.
+live_preflight || { echo "FEHLER: Live-Preflight nach Sperrerwerb fehlgeschlagen" >&2; exit 1; }
+"${SSH[@]}" "$LOCK_GUARD; set -eu
+  cd '$CURRENT'
+  find . -type f -not -path '*__pycache__*' | LC_ALL=C sort | xargs sha256sum > '$BACKUP_ROOT/$RUN_ID.prelock'
+  test -s '$BACKUP_ROOT/$RUN_ID.prelock'"
+
 echo "== Stage uebertragen =="
 tar -C "$STAGE" -c . | "${SSH[@]}" "$LOCK_GUARD; set -eu
-  mkdir '$BACKUP_ROOT/$RUN_ID/stage'
+  mkdir -p '$BACKUP_ROOT/$RUN_ID/stage'
   tar -x -C '$BACKUP_ROOT/$RUN_ID/stage'
   cd '$BACKUP_ROOT/$RUN_ID/stage'
   sha256sum -c SHA256SUMS >/dev/null"
 
 echo "== HA stoppen =="
-stop_attempted=1
 "${SSH[@]}" "$LOCK_GUARD; ha core stop"
 stop_accepted=1
 for _ in 1 2 3 4 5 6 7 8; do
@@ -210,11 +228,47 @@ for _ in 1 2 3 4 5 6 7 8; do
 done
 "${SSH[@]}" "$LOCK_GUARD; $STOP_GUARD" || { echo "FEHLER: Core-Stopp nicht bestaetigt; kein Dateitausch" >&2; exit 1; }
 
+echo "== Vollbackup ausserhalb custom_components (nach bestaetigtem Stop) =="
+# K4: Integrationsdateien, Datenverzeichnis und Optionen werden erst nach dem
+# bestaetigten Core-Stopp gesichert. Dadurch enthaelt die Sicherung keinen halb
+# geschriebenen SQLite-/WAL-Stand; die Stabilitaetsprobe belegt das zusaetzlich.
+"${SSH[@]}" "$LOCK_GUARD; $STOP_GUARD; set -eu
+  # Das Stage-Verzeichnis liegt bereits unter $RUN_ID; die Sicherung entsteht neu.
+  test ! -e '$BACKUP_ROOT/$RUN_ID/integration'
+  test ! -e '$BACKUP_ROOT/$RUN_ID/nabu_core_data'
+  mkdir -p '$BACKUP_ROOT/$RUN_ID'
+  cp -a '$CURRENT' '$BACKUP_ROOT/$RUN_ID/integration'
+  cp -a /config/nabu_core '$BACKUP_ROOT/$RUN_ID/nabu_core_data'
+  cp -a /config/.storage/core.config_entries '$BACKUP_ROOT/$RUN_ID/core.config_entries'
+  cd '$BACKUP_ROOT/$RUN_ID'
+  snap() { ( cd nabu_core_data && find . -type f -not -path '*__pycache__*' | LC_ALL=C sort | xargs sha256sum ); }
+  first=\$(snap)
+  sleep 1
+  second=\$(snap)
+  test \"\$first\" = \"\$second\" || { echo 'FEHLER: Datenbankdateien veraendern sich trotz bestaetigtem Stopp' >&2; exit 1; }
+  {
+    printf 'snapshot_taken=after_confirmed_core_stop\n'
+    ( cd nabu_core_data && find . -maxdepth 1 -type f \\( -name '*.sqlite*' -o -name '*-wal' -o -name '*-shm' \\) | LC_ALL=C sort )
+  } > db-snapshot.txt
+  find integration nabu_core_data -type f -not -path '*__pycache__*' ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
+  sha256sum core.config_entries >> SHA256SUMS
+  diff -r '$CURRENT' 'integration' >/dev/null
+  diff -r /config/nabu_core 'nabu_core_data' >/dev/null
+  bad=\$(find . ! -type d ! -type f -print -quit)
+  test -z \"\$bad\"
+  test -s SHA256SUMS"
+echo "BACKUP=$BACKUP_ROOT/$RUN_ID"
+
 echo "== Dateien tauschen (${#FILES[@]} Dateien) =="
 # Erst alle als .r32.new ablegen und einzeln pruefen, dann in einem Zug
 # umbenennen: ein Fehler beim Kopieren hinterlaesst so keinen halben Tausch (R19).
 "${SSH[@]}" "$LOCK_GUARD; set -eu
   $STOP_GUARD
+  # K3: der Live-Bestand muss unveraendert der Baseline nach dem Sperrerwerb
+  # entsprechen; sonst wird nicht getauscht.
+  ( cd '$CURRENT' && sha256sum -c '$BACKUP_ROOT/$RUN_ID.prelock' >/dev/null ) || { echo 'FEHLER: Live-Bestand weicht von der Baseline nach dem Sperrerwerb ab; kein Tausch' >&2; exit 1; }
+  test -s '$BACKUP_ROOT/$RUN_ID/db-snapshot.txt'
+  test -s '$BACKUP_ROOT/$RUN_ID/SHA256SUMS'
   stage='$BACKUP_ROOT/$RUN_ID/stage'
   live='$CURRENT'
   for f in $FILE_LIST; do

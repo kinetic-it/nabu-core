@@ -1,101 +1,262 @@
 #!/usr/bin/env bash
-# Nabu Core - Rollback der Stufe A (R32)
+# Nabu Core - Rollback einer Stufeninstallation gegen das gepruefte Vollbackup.
 #
-# Stellt das Integrationsverzeichnis aus dem Vollbackup wieder her, das
-# install_stage_a.sh vor dem Tausch angelegt hat. Die Konfigurationseintraege
-# werden NICHT angefasst: Stufe A aendert keine Optionen, also gibt es dort
-# nichts zurueckzudrehen - jede Aenderung waere ein unnoetiges Risiko.
+# Zurueckgestellt werden GENAU die Dateien, die das Paket (SHA256SUMS des Stage)
+# benannt hat - bei R33 sind das config_flow.py, strings.json und die beiden
+# Uebersetzungen, bei einem nabu_core-Paket entsprechend die Module. Alle anderen
+# Integrationsdateien, /config/nabu_core und /config/.storage/core.config_entries
+# bleiben unberuehrt.
 #
-# Aufruf: rollback_stage_a.sh --confirmed-failure /config/backups/nabu-stage-a/<RUN_ID> <lock-token>
+# Aufruf:
+#   rollback_stage_a.sh --confirmed-failure /config/backups/nabu-stage-a/<RUN_ID> <TOKEN> <STAGE>
 #
-# Bei unklarem SSH-Ergebnis nicht erneut ausfuehren: der Lock bleibt stehen und
-# die Lage muss von Hand geprueft werden.
+# Umgebung: HA_TARGET=root@host  HA_SSH_KEY=/pfad/zum/key
+#
+# Sicherheitsvertrag (R33):
+#   K1 Ein gemeinsamer Sperrvertrag: Installer, Settle und Rollback nutzen
+#      ausschliesslich /config/backups/nabu-stage-a.lock. Es gibt keinen zweiten
+#      Sperrpfad, der mit dem Installer nicht wechselwirkt.
+#   K2 Eindeutiger Laufbesitzer: der Besitz wird mit einer exklusiv angelegten
+#      Behauptungsdatei (noclobber) festgeschrieben. Ein zweiter Prozess mit dem
+#      selben Token kann die Sperre nicht ebenfalls passieren.
+#   K3 Revalidierung: alle Hash- und Zustandspruefungen laufen erneut nach dem
+#      Sperrerwerb und ein weiteres Mal unmittelbar vor dem Dateitausch.
+#   K5 Options-Gate: weicht core.config_entries vom gesicherten Stand ab, wird
+#      nichts getauscht. Optionen werden ausschliesslich ueber den Dialog
+#      zurueckgesetzt, niemals durch direktes Schreiben dieser Datei.
+#
+# Bei unklarem SSH-Ergebnis nicht erneut ausfuehren: die Sperre bleibt stehen.
 set -euo pipefail
-for tool in timeout ssh; do command -v "$tool" >/dev/null || { echo "FEHLER: $tool fehlt" >&2; exit 1; }; done
+for tool in timeout ssh sha256sum jq; do command -v "$tool" >/dev/null || { echo "FEHLER: $tool fehlt" >&2; exit 1; }; done
 timeout_version=$(timeout --version 2>/dev/null) || { echo "FEHLER: GNU timeout erforderlich" >&2; exit 1; }
 [[ "$timeout_version" == *"GNU coreutils"* ]] || { echo "FEHLER: GNU timeout erforderlich" >&2; exit 1; }
-[[ "${1:-}" == --confirmed-failure ]] || { echo 'FEHLER: bestaetigter Fehler erforderlich (--confirmed-failure)' >&2; exit 1; }
+[[ "${1:-}" = --confirmed-failure ]] || { echo 'FEHLER: bestaetigter Fehler erforderlich (--confirmed-failure)' >&2; exit 1; }
 BACKUP="${2:?backup directory required}"
 TOKEN="${3:?lock token required}"
+STAGE="${4:?stage directory required}"
 [[ "$BACKUP" =~ ^/config/backups/nabu-stage-a/[0-9]{8}-[0-9]{6}-[0-9]+$ ]] || { echo 'FEHLER: ungueltiger Backup-Pfad' >&2; exit 1; }
 [[ "$TOKEN" =~ ^[0-9]{8}-[0-9]{6}-[0-9]+$ ]] || { echo 'FEHLER: ungueltiger Lock-Token' >&2; exit 1; }
+[[ "$BACKUP" == "/config/backups/nabu-stage-a/$TOKEN" ]] || { echo 'FEHLER: Backup-Pfad und Token gehoeren nicht zusammen' >&2; exit 1; }
+test -d "$STAGE" || { echo 'FEHLER: Stage fehlt' >&2; exit 1; }
+test -f "$STAGE/SHA256SUMS" || { echo 'FEHLER: Stage-SHA256SUMS fehlt' >&2; exit 1; }
+
+# Die Dateiliste kommt - wie beim Installer - aus dem Paket selbst und wird
+# gegen dieselbe Allowlist geprueft. Ein Rollback kann damit niemals mehr
+# Dateien anfassen als die Installation selbst.
+mapfile -t stage_entries < <(awk 'NF >= 2 {print $NF}' "$STAGE/SHA256SUMS")
+(( ${#stage_entries[@]} >= 1 )) || { echo 'FEHLER: Stage-SHA256SUMS ist leer' >&2; exit 1; }
+FILES=()
+for entry in "${stage_entries[@]}"; do
+  [[ "$entry" =~ ^(nabu_core/[a-z0-9_]+\.py|config_flow\.py|strings\.json|translations/[a-z]{2}\.json)$ ]] || {
+    echo "FEHLER: unerlaubter Manifestpfad: $entry" >&2
+    exit 1
+  }
+  FILES+=("$entry")
+done
+(( ${#FILES[@]} == $(printf '%s\n' "${FILES[@]}" | sort -u | wc -l) )) || { echo 'FEHLER: doppelter Eintrag in SHA256SUMS' >&2; exit 1; }
+for f in "${FILES[@]}"; do
+  test -s "$STAGE/$f" || { echo "FEHLER: Stage unvollstaendig: $f" >&2; exit 1; }
+done
+( cd "$STAGE" && sha256sum -c SHA256SUMS >/dev/null ) || { echo 'FEHLER: Stage-Hashes stimmen nicht' >&2; exit 1; }
+(( $(find "$STAGE" -type f | wc -l) == ${#FILES[@]} + 1 )) || { echo 'FEHLER: Stage enthaelt fremde Dateien' >&2; exit 1; }
+EXPECTED=""
+for f in "${FILES[@]}"; do
+  h=$(awk -v f="$f" '$2 == f {print $1}' "$STAGE/SHA256SUMS")
+  [[ "$h" =~ ^[0-9a-f]{64}$ ]] || { echo "FEHLER: ungueltiger Hash fuer $f" >&2; exit 1; }
+  EXPECTED+="$f=$h "
+done
+FILE_LIST="${FILES[*]}"
+
 HA_TARGET="${HA_TARGET:?explicit HA_TARGET required}"
 HA_SSH_KEY="${HA_SSH_KEY:?explicit HA_SSH_KEY required}"
 [[ "$HA_TARGET" =~ ^root@[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'FEHLER: ungueltiges HA-Ziel' >&2; exit 1; }
 SSH_TIMEOUT="${HA_SSH_TIMEOUT:-90}"
 [[ "$SSH_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] && (( SSH_TIMEOUT <= 180 )) || { echo 'FEHLER: ungueltiger SSH-Timeout' >&2; exit 1; }
+ROLLBACK_START_WAIT="${ROLLBACK_START_WAIT:-45}"
+[[ "$ROLLBACK_START_WAIT" =~ ^[0-9]{1,2}$ ]] && (( ROLLBACK_START_WAIT <= 90 )) || { echo 'FEHLER: ungueltige Startwartezeit' >&2; exit 1; }
+ROLLBACK_LOCK_WAIT="${ROLLBACK_LOCK_WAIT:-1}"
+[[ "$ROLLBACK_LOCK_WAIT" =~ ^[0-9]{1,2}$ ]] && (( ROLLBACK_LOCK_WAIT <= 30 )) || { echo 'FEHLER: ungueltige Sperrwartezeit' >&2; exit 1; }
 SSH=(timeout --signal=TERM --kill-after=5 "${SSH_TIMEOUT}s" ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -i "$HA_SSH_KEY" "$HA_TARGET")
 
-echo 'ROLLBACK: bei SSH-Unklarheit nicht erneut ausfuehren; Lock bleibt bestehen.' >&2
-"${SSH[@]}" "BACKUP='$BACKUP' TOKEN='$TOKEN' /bin/sh -s" <<'REMOTE'
-set -eu
-LOCK=/config/backups/nabu-stage-a.lock
-CURRENT=/config/custom_components/kinetic_voice_router
-RDIR=$BACKUP/rollback
-FAILED=$BACKUP/failed-integration
-lock_check() { test -f "$LOCK/owner" && test "$(cat "$LOCK/owner")" = "$TOKEN"; }
-check_domains() {
-  count=0
-  for f in /config/custom_components/*/manifest.json; do
-    [ -f "$f" ] || continue
-    domain=$(jq -er 'select(type=="object") | .domain | select(type=="string")' "$f")
-    if [ "$domain" = kinetic_voice_router ]; then
-      count=$((count + 1))
-      [ "$f" = "$CURRENT/manifest.json" ]
-    fi
-  done
-  [ "$count" -eq 1 ]
+# Labormodus: HA_LAB_ROOT zeigt auf eine Wegwerf-Wurzel. Dann laufen die
+# Remote-Bloecke lokal unter sh -c und '/config' wird umgeschrieben. Produktiv
+# bleibt dieser Zweig unbenutzt.
+ssh_run() {
+  if [ -n "${HA_LAB_ROOT:-}" ]; then
+    local cmd
+    cmd=$(printf '%s' "$1" | sed "s#/config#${HA_LAB_ROOT}/config#g")
+    sh -c "$cmd"
+  else
+    "${SSH[@]}" "$1"
+  fi
 }
-lock_check
-test -d "$BACKUP/integration"
-test -s "$BACKUP/SHA256SUMS"
-cd "$BACKUP"
-bad=$(find . ! -type d ! -type f -print -quit)
-test -z "$bad"
-sha256sum -c SHA256SUMS >/dev/null
-test -d "$BACKUP/integration/nabu_core"
-check_domains
-test ! -e "$RDIR"
 
+ssh_run "BACKUP='$BACKUP' TOKEN='$TOKEN' EXPECTED='$EXPECTED' FILE_LIST='$FILE_LIST' ROLLBACK_START_WAIT='$ROLLBACK_START_WAIT' ROLLBACK_LOCK_WAIT='$ROLLBACK_LOCK_WAIT' /bin/sh -s" <<'REMOTE'
+set -eu
+LAB_PREFIX=${HA_LAB_ROOT:-}
+CURRENT="${LAB_PREFIX}/config/custom_components/kinetic_voice_router"
+# K1: genau eine Sperre fuer Installer, Settle und Rollback.
+LOCK="${LAB_PREFIX}/config/backups/nabu-stage-a.lock"
+BACKUP_ROOT="${LAB_PREFIX}/config/backups/nabu-stage-a"
+ENTRIES="${LAB_PREFIX}/config/.storage/core.config_entries"
+DATA="${LAB_PREFIX}/config/nabu_core"
+
+hash_file() { sha256sum "$1" | awk '{print $1}'; }
+expected_hash() { printf '%s\n' "$EXPECTED" | tr ' ' '\n' | awk -F= -v f="$1" '$1 == f {print $2}'; }
+data_digest() { ( cd "$DATA" && find . -type f -print0 | sort -z | xargs -0 sha256sum ) | sha256sum | awk '{print $1}'; }
+other_digest() {
+  # Alle Dateien ausser den vom Paket benannten.
+  set --
+  for f in $FILE_LIST; do set -- "$@" ! -path "./$f"; done
+  ( cd "$CURRENT" && find . -type f "$@" -print0 | sort -z | xargs -0 sha256sum ) | sha256sum | awk '{print $1}'
+}
 stop_guard() {
-  set -eu
   stats=$(ha core stats --no-progress --raw-json </dev/null)
   printf '%s' "$stats" | jq -e '.result == "error" and .error_key == "homeassistant_not_running_error"' >/dev/null
   supervisor=$(ha supervisor info --no-progress --raw-json </dev/null)
   printf '%s' "$supervisor" | jq -e '.result == "ok" and .data.healthy == true' >/dev/null
 }
+running_guard() {
+  stats=$(ha core stats --no-progress --raw-json </dev/null)
+  printf '%s' "$stats" | jq -e '.result == "ok" and (.data.memory_usage | type == "number")' >/dev/null
+}
 
-mkdir -m 700 "$RDIR"
-lock_check
-stats=$(ha core stats --no-progress --raw-json </dev/null)
-if printf '%s' "$stats" | jq -e '.result == "ok" and (.data.memory_usage | type == "number")' >/dev/null; then
+# --- K3: vollstaendige Pruefung als Funktion, damit sie mehrfach laufen kann ---
+verify_all() {
+  verify_phase="$1"
+  test -d "$BACKUP/integration"
+  test -s "$BACKUP/SHA256SUMS"
+  test -s "$ENTRIES"
+  test -d "$DATA"
+  test -s "$BACKUP/core.config_entries"
+  ( cd "$BACKUP" && sha256sum -c SHA256SUMS >/dev/null ) || { echo "FEHLER[$verify_phase]: Backup-Hashes stimmen nicht" >&2; return 1; }
+  for f in $FILE_LIST; do
+    test -s "$CURRENT/$f" || { echo "FEHLER[$verify_phase]: Live-Datei fehlt: $f" >&2; return 1; }
+    test -s "$BACKUP/integration/$f" || { echo "FEHLER[$verify_phase]: Backup-Datei fehlt: $f" >&2; return 1; }
+  done
+  all_backup=1
+  all_stage=1
+  for f in $FILE_LIST; do
+    live=$(hash_file "$CURRENT/$f")
+    old=$(hash_file "$BACKUP/integration/$f")
+    expected=$(expected_hash "$f")
+    [ "$live" = "$old" ] || all_backup=0
+    [ "$live" = "$expected" ] || all_stage=0
+  done
+  if [ "$all_backup" -eq 1 ]; then verify_state=already; return 0; fi
+  [ "$all_stage" -eq 1 ] || { echo "FEHLER[$verify_phase]: Live-Hashes sind weder gepruefter Kandidatenstand noch Backup; kein Tausch" >&2; return 1; }
+  # K5: Optionen muessen unveraendert dem gesicherten Stand entsprechen. Sonst
+  # zuerst ueber den Optionsdialog zuruecksetzen - nie core.config_entries direkt.
+  [ "$(hash_file "$ENTRIES")" = "$(hash_file "$BACKUP/core.config_entries")" ] || {
+    echo "FEHLER[$verify_phase]: Optionen weichen vom gesicherten Stand ab." >&2
+    echo "Vor dem Code-Rueckbau die frueheren Optionen (alarm_media, alarm_cycle_on/off) im Optionsdialog wiederherstellen; core.config_entries niemals direkt schreiben." >&2
+    return 1
+  }
+  verify_state=candidate
+  return 0
+}
+
+# --- K1/K2: Sperrvertrag mit exklusiver Behauptung -------------------------
+claim_owner_record() {
+  claim_path="$1"; claim_kind="$2"
+  ( set -C; printf '%s %s %s %s\n' "$claim_kind" "$TOKEN" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$claim_path" ) 2>/dev/null
+}
+lock_acquire() {
+  if [ -d "$LOCK" ]; then
+    test -f "$LOCK/owner" || { echo 'FEHLER: Sperre ohne Besitzerdatei' >&2; return 1; }
+    [ "$(cat "$LOCK/owner")" = "$TOKEN" ] || { echo 'FEHLER: Sperre gehoert einem anderen Lauf' >&2; return 1; }
+    test -f "$LOCK/installed" || { echo 'FEHLER: Sperre ohne installed-Marke; Installation nicht abgeschlossen' >&2; return 1; }
+    test ! -e "$LOCK/claim.rollback" || { echo 'FEHLER: Rollback bereits beantragt (Behauptung vorhanden)' >&2; return 1; }
+    claim_owner_record "$LOCK/claim.rollback" rollback || { echo 'FEHLER: Rollback-Behauptung nicht exklusiv erwerbbar' >&2; return 1; }
+    LOCK_MODE=takeover
+    return 0
+  fi
+  grep -q "^$TOKEN settled " "$BACKUP_ROOT/settled.log" 2>/dev/null || { echo "FEHLER: weder Sperre noch Settle-Nachweis fuer $TOKEN" >&2; return 1; }
+  mkdir "$LOCK" 2>/dev/null || { echo 'FEHLER: Sperre nicht exklusiv erwerbbar' >&2; return 1; }
+  printf '%s' "$TOKEN" > "$LOCK/owner"
+  claim_owner_record "$LOCK/claim.rollback" rollback || { rm -rf "$LOCK"; echo 'FEHLER: Rollback-Behauptung nicht exklusiv erwerbbar' >&2; return 1; }
+  LOCK_MODE=recovery
+  return 0
+}
+
+# --- Pruefung 1: vor dem Sperrerwerb (rein lesend, ohne HA-Aufruf) ---------
+verify_all pre-lock
+if [ "$verify_state" = already ]; then
+  echo "ALREADY_ROLLED_BACK: benannte Dateien entsprechen dem geprueften Backup; keine HA-Aktion."
+  exit 0
+fi
+
+lock_acquire || exit 1
+
+# --- K3: Pruefung 2 direkt nach dem Sperrerwerb ----------------------------
+verify_all post-lock || exit 1
+before_entries=$(hash_file "$ENTRIES")
+before_data=$(data_digest)
+before_other=$(other_digest)
+# Erst jetzt, nach Sperrerwerb und Revalidierung, wird der Dienst beobachtet.
+was_running=0
+if running_guard; then was_running=1; fi
+
+stopped_by_us=0
+started=0
+swap_started=0
+cleanup() {
+  rc=$?
+  trap - EXIT
+  for f in $FILE_LIST; do rm -f "$CURRENT/$f.r33.rollback.new"; done
+  if [ "$stopped_by_us" -eq 1 ] && [ "$started" -eq 0 ]; then
+    if [ "$swap_started" -eq 1 ]; then
+      echo 'FEHLER: Tausch hat begonnen; Core bleibt gestoppt, Sperre bleibt erhalten' >&2
+    else
+      ha core start --no-progress --raw-json </dev/null >/dev/null 2>&1 || true
+    fi
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+
+if [ "$was_running" -eq 1 ]; then
   stop=$(ha core stop --no-progress --raw-json </dev/null)
   printf '%s' "$stop" | jq -e '.result == "ok"' >/dev/null
+  stopped_by_us=1
 fi
+if [ "$ROLLBACK_LOCK_WAIT" != 0 ]; then sleep "$ROLLBACK_LOCK_WAIT"; fi
 stopped=0
 for _ in 1 2 3 4 5 6 7 8; do
   if stop_guard; then stopped=1; break; fi
   sleep 2
 done
-[ "$stopped" -eq 1 ]
+[ "$stopped" -eq 1 ] || { echo 'FEHLER: Core-Stopp nicht bestaetigt; kein Tausch' >&2; exit 1; }
 
-# Erst nach bestaetigtem Stop wird getauscht: gestoppt -> alt weg, Backup rein.
-lock_check
-check_domains
-test -d "$CURRENT"
-mv "$CURRENT" "$FAILED"
-mv "$BACKUP/integration" "$CURRENT"
-diff -r "$CURRENT" "$FAILED" >/dev/null 2>&1 && echo "WARNUNG: Kandidat und Backup identisch" >&2 || true
-check_domains
-count=$(find "$CURRENT" -type f -not -path '*__pycache__*' | wc -l)
-test "$count" -eq 42
+# --- K3: Pruefung 3 unmittelbar vor dem Tausch -----------------------------
+verify_all pre-swap || exit 1
+[ "$(hash_file "$ENTRIES")" = "$before_entries" ] || { echo 'FEHLER: core.config_entries waehrend des Laufs veraendert' >&2; exit 1; }
+[ "$(data_digest)" = "$before_data" ] || { echo 'FEHLER: Datenverzeichnis waehrend des Laufs veraendert' >&2; exit 1; }
+[ "$(other_digest)" = "$before_other" ] || { echo 'FEHLER: andere Integrationsdateien waehrend des Laufs veraendert' >&2; exit 1; }
 
-lock_check
-start=$(ha core start --no-progress --raw-json </dev/null)
-printf '%s' "$start" | jq -e '.result == "ok"' >/dev/null
-sleep 45
-stats=$(ha core stats --no-progress --raw-json </dev/null)
-printf '%s' "$stats" | jq -e '.result == "ok" and (.data.memory_usage | type == "number")' >/dev/null
-echo "ROLLBACK_STARTED_UNVERIFIED: Lock bleibt. Unabhaengige Dienst- und Dateipruefung erforderlich."
+# Jede Quelldatei erst separat kopieren und hashen; ausschliesslich die vom
+# Paket benannten Dateinamen werden anschliessend atomar ersetzt.
+for f in $FILE_LIST; do
+  cp -p "$BACKUP/integration/$f" "$CURRENT/$f.r33.rollback.new"
+  test "$(hash_file "$CURRENT/$f.r33.rollback.new")" = "$(hash_file "$BACKUP/integration/$f")"
+done
+swap_started=1
+for f in $FILE_LIST; do mv "$CURRENT/$f.r33.rollback.new" "$CURRENT/$f"; done
+for f in $FILE_LIST; do test "$(hash_file "$CURRENT/$f")" = "$(hash_file "$BACKUP/integration/$f")"; done
+test "$(other_digest)" = "$before_other"
+test "$(hash_file "$ENTRIES")" = "$before_entries"
+test "$(data_digest)" = "$before_data"
+test -z "$(find "$CURRENT" -name '*.r33.rollback.new' -print -quit)"
+
+if [ "$was_running" -eq 1 ]; then
+  start=$(ha core start --no-progress --raw-json </dev/null)
+  printf '%s' "$start" | jq -e '.result == "ok"' >/dev/null
+  started=1
+  sleep "$ROLLBACK_START_WAIT"
+  running_guard || { echo 'FEHLER: Core nicht bestaetigt gestartet' >&2; exit 1; }
+fi
+# Das Werkzeug veraendert nie Sperre, core.config_entries oder /config/nabu_core.
+echo "ROLLBACK_STAGED_STARTED_UNVERIFIED: Dateien zurueck; Sperre bleibt (Modus $LOCK_MODE)."
 exit 10
+
 REMOTE
