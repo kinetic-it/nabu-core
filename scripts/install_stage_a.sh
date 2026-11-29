@@ -90,6 +90,18 @@ if [ "${1:-}" = "--settle" ]; then
       echo 'FEHLER: Rollback-Behauptung aktiv; Settle verweigert' >&2
       exit 3
     fi
+    # K2: Settle nimmt selbst eine exklusive Behauptung. Ein Rollback, der
+    # zwischen Pruefung und Freigabe startet, findet sie vor und bricht ab;
+    # damit gibt es kein Fenster, in dem beide Seiten die Sperre passieren.
+    ( set -C; printf 'settle %s %s %s\n' '$TOKEN' \"\$\$\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > '$LOCK_DIR/claim.settle' ) 2>/dev/null || {
+      echo 'FEHLER: Settle-Behauptung nicht exklusiv erwerbbar' >&2
+      exit 4
+    }
+    if [ -e '$LOCK_DIR/claim.rollback' ]; then
+      rm -f '$LOCK_DIR/claim.settle'
+      echo 'FEHLER: Rollback-Behauptung aktiv; Settle verweigert' >&2
+      exit 3
+    fi
     $RUNNING_GUARD
     # Der Nachweis gehoert in eine Datei, nicht in das Verzeichnis: ein Marker im
     # Lock-Verzeichnis verhindert das abschliessende rmdir. Wiederholtes Settle ist
@@ -98,7 +110,7 @@ if [ "${1:-}" = "--settle" ]; then
       test -f '$LOCK_DIR/installed'
       printf '%s settled %s\n' '$TOKEN' \"\$(date -Is)\" >> '$BACKUP_ROOT/settled.log'
     fi
-    rm -f '$LOCK_DIR/owner' '$LOCK_DIR/installed' '$LOCK_DIR/settled' '$LOCK_DIR/claim'
+    rm -f '$LOCK_DIR/owner' '$LOCK_DIR/installed' '$LOCK_DIR/settled' '$LOCK_DIR/claim' '$LOCK_DIR/claim.settle'
     rmdir '$LOCK_DIR'"
   echo "SETTLED: Lock freigegeben."
   exit 0

@@ -167,6 +167,9 @@ lock_acquire() {
     [ "$(cat "$LOCK/owner")" = "$TOKEN" ] || { echo 'FEHLER: Sperre gehoert einem anderen Lauf' >&2; return 1; }
     test -f "$LOCK/installed" || { echo 'FEHLER: Sperre ohne installed-Marke; Installation nicht abgeschlossen' >&2; return 1; }
     test ! -e "$LOCK/claim.rollback" || { echo 'FEHLER: Rollback bereits beantragt (Behauptung vorhanden)' >&2; return 1; }
+    # K2: ein laufendes Settle hat seine eigene Behauptung gesetzt; dann darf
+    # kein Rollback dieselbe Sperre uebernehmen.
+    test ! -e "$LOCK/claim.settle" || { echo 'FEHLER: Settle laeuft (Behauptung vorhanden)' >&2; return 1; }
     claim_owner_record "$LOCK/claim.rollback" rollback || { echo 'FEHLER: Rollback-Behauptung nicht exklusiv erwerbbar' >&2; return 1; }
     LOCK_MODE=takeover
     return 0
@@ -174,6 +177,13 @@ lock_acquire() {
   grep -q "^$TOKEN settled " "$BACKUP_ROOT/settled.log" 2>/dev/null || { echo "FEHLER: weder Sperre noch Settle-Nachweis fuer $TOKEN" >&2; return 1; }
   mkdir "$LOCK" 2>/dev/null || { echo 'FEHLER: Sperre nicht exklusiv erwerbbar' >&2; return 1; }
   printf '%s' "$TOKEN" > "$LOCK/owner"
+  # K2: ein Settle, das zwischen Settle-Nachweis und mkdir startet, legt seine
+  # Behauptung an; der Rollback gibt die Sperre dann wieder frei.
+  if [ -e "$LOCK/claim.settle" ]; then
+    rm -rf "$LOCK"
+    echo 'FEHLER: Settle laeuft (Behauptung vorhanden)' >&2
+    return 1
+  fi
   claim_owner_record "$LOCK/claim.rollback" rollback || { rm -rf "$LOCK"; echo 'FEHLER: Rollback-Behauptung nicht exklusiv erwerbbar' >&2; return 1; }
   LOCK_MODE=recovery
   return 0
