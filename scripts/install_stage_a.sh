@@ -82,36 +82,56 @@ if [ "${1:-}" = "--settle" ]; then
     exit 0
   fi
   [ "$state" = "PRESENT" ] || { echo "FEHLER: kein Lock und kein Settle-Nachweis fuer $TOKEN" >&2; exit 1; }
-  "${SSH[@]}" "set -eu
-    test -f '$LOCK_DIR/owner'
-    test \"\$(cat '$LOCK_DIR/owner')\" = '$TOKEN'
-    # K2: laeuft ein Rollback unter derselben Sperre, darf Settle sie nicht entfernen.
-    if [ -e '$LOCK_DIR/claim.rollback' ]; then
-      echo 'FEHLER: Rollback-Behauptung aktiv; Settle verweigert' >&2
-      exit 3
-    fi
-    # K2: Settle nimmt selbst eine exklusive Behauptung. Ein Rollback, der
-    # zwischen Pruefung und Freigabe startet, findet sie vor und bricht ab;
-    # damit gibt es kein Fenster, in dem beide Seiten die Sperre passieren.
-    ( set -C; printf 'settle %s %s %s\n' '$TOKEN' \"\$\$\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > '$LOCK_DIR/claim.settle' ) 2>/dev/null || {
-      echo 'FEHLER: Settle-Behauptung nicht exklusiv erwerbbar' >&2
-      exit 4
-    }
-    if [ -e '$LOCK_DIR/claim.rollback' ]; then
-      rm -f '$LOCK_DIR/claim.settle'
-      echo 'FEHLER: Rollback-Behauptung aktiv; Settle verweigert' >&2
-      exit 3
-    fi
-    $RUNNING_GUARD
-    # Der Nachweis gehoert in eine Datei, nicht in das Verzeichnis: ein Marker im
-    # Lock-Verzeichnis verhindert das abschliessende rmdir. Wiederholtes Settle ist
-    # erlaubt, damit ein halb ausgefuehrter Lauf nicht in einem toten Lock endet.
-    if ! grep -q '^$TOKEN settled' '$BACKUP_ROOT/settled.log' 2>/dev/null; then
-      test -f '$LOCK_DIR/installed'
-      printf '%s settled %s\n' '$TOKEN' \"\$(date -Is)\" >> '$BACKUP_ROOT/settled.log'
-    fi
-    rm -f '$LOCK_DIR/owner' '$LOCK_DIR/installed' '$LOCK_DIR/settled' '$LOCK_DIR/claim' '$LOCK_DIR/claim.settle'
-    rmdir '$LOCK_DIR'"
+  "${SSH[@]}" "TOKEN='$TOKEN' LOCK='$LOCK_DIR' BACKUP_ROOT='$BACKUP_ROOT' /bin/sh -s" <<'SETTLE'
+set -eu
+# K2: Settle und Rollback teilen sich genau einen Operations-Claim. Er wird mit
+# mkdir atomar erworben (der Kernel entscheidet, nicht eine Existenzpruefung);
+# damit ist gegenseitige Exklusivitaet ohne Fenster zwischen Pruefung und
+# Erzeugung gewaehrleistet.
+claim_dir="$LOCK/claim.d"
+GEN=""
+release() {
+  [ -f "$claim_dir/holder" ] || return 0
+  grep -q "^op=settle token=$TOKEN gen=$GEN pid=$$ " "$claim_dir/holder" || return 0
+  rm -f "$claim_dir/holder"
+  rmdir "$claim_dir" 2>/dev/null || true
+}
+mkdir "$claim_dir" 2>/dev/null || {
+  echo 'FEHLER: Operations-Claim belegt; Settle verweigert' >&2
+  exit 4
+}
+# Generation erst nach dem Erwerb lesen: sie identifiziert genau diese Sperre.
+GEN=$(cat "$LOCK/gen" 2>/dev/null || echo '')
+printf 'op=settle token=%s gen=%s pid=%s at=%s
+' "$TOKEN" "$GEN" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$claim_dir/holder" || {
+  rmdir "$claim_dir" 2>/dev/null || true
+  echo 'FEHLER: Claim-Metadaten nicht schreibbar' >&2
+  exit 4
+}
+trap 'release' EXIT
+# Revalidierung nach dem atomaren Erwerb: Besitzer, Generation und Zustand
+# koennen sich waehrend des Erwerbs geaendert haben. Abweichung = fail-closed.
+[ -f "$LOCK/owner" ] || { echo 'FEHLER: Sperre ohne Besitzerdatei' >&2; exit 3; }
+[ "$(cat "$LOCK/owner")" = "$TOKEN" ] || { echo 'FEHLER: Sperre gehoert einem anderen Lauf' >&2; exit 3; }
+[ "$GEN" = "$(cat "$LOCK/gen" 2>/dev/null || echo '')" ] || { echo 'FEHLER: Lock-Generation gewechselt' >&2; exit 3; }
+[ -f "$LOCK/installed" ] || { echo 'FEHLER: Sperre ohne installed-Marke; Installation nicht abgeschlossen' >&2; exit 3; }
+# Settle erst, wenn der Core nachweislich wieder laeuft.
+stats=$(ha core stats --no-progress --raw-json)
+printf '%s' "$stats" | jq -e '.result == "ok" and (.data.memory_usage | type == "number")' >/dev/null
+# Der Nachweis gehoert in eine Datei, nicht in das Verzeichnis. Wiederholtes
+# Settle ist erlaubt, damit ein halb ausgefuehrter Lauf nicht in einem toten
+# Lock endet.
+if ! grep -q "^$TOKEN settled " "$BACKUP_ROOT/settled.log" 2>/dev/null; then
+  printf '%s settled %s
+' "$TOKEN" "$(date -Is)" >> "$BACKUP_ROOT/settled.log"
+fi
+# Atomarer Abschluss: das Lock-Verzeichnis verschwindet in genau einer
+# rename-Operation, samt Claim. Es gibt kein Fenster, in dem die Sperre noch
+# existiert, der Claim aber schon frei waere - oder umgekehrt.
+SEAL="$BACKUP_ROOT/nabu-stage-a.lock.sealed-$TOKEN-$$"
+mv "$LOCK" "$SEAL"
+rm -rf "$SEAL"
+SETTLE
   echo "SETTLED: Lock freigegeben."
   exit 0
 fi
@@ -178,17 +198,27 @@ if [ "${2:-}" = "--preflight-only" ]; then
 fi
 
 echo "== Lock =="
-# K1/K2: eine Sperre fuer Installation, Settle und Rollback; der Besitz wird mit
-# einer exklusiv angelegten Behauptung (noclobber) festgeschrieben.
-LOCK_GUARD="set -eu; test -f '$LOCK_DIR/owner'; test \"\$(cat '$LOCK_DIR/owner')\" = '$RUN_ID'; test ! -e '$LOCK_DIR/claim.rollback'"
+# K1/K2: eine Sperre fuer Installation, Settle und Rollback. Der Besitz wird
+# durch genau einen atomar erworbenen Operations-Claim festgeschrieben; die
+# Generation identifiziert diese Sperre ueber alle SSH-Aufrufe hinweg.
+GEN="$RUN_ID-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+LOCK_GUARD="set -eu; test -f '$LOCK_DIR/owner'; test \"\$(cat '$LOCK_DIR/owner')\" = '$RUN_ID'; test \"\$(cat '$LOCK_DIR/gen')\" = '$GEN'; grep -q '^op=install token=$RUN_ID gen=$GEN ' '$LOCK_DIR/claim.d/holder'"
 "${SSH[@]}" "set -eu
   mkdir -p '$BACKUP_ROOT'
-  test ! -e '$LOCK_DIR/claim.rollback'
   mkdir '$LOCK_DIR'
   printf '%s' '$RUN_ID' > '$LOCK_DIR/owner'
-  ( set -C; printf 'install %s %s %s\n' '$RUN_ID' \"\$\$\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > '$LOCK_DIR/claim' ) 2>/dev/null" || {
+  printf '%s' '$GEN' > '$LOCK_DIR/gen'
+  mkdir '$LOCK_DIR/claim.d'
+  printf 'op=install token=%s gen=%s pid=%s at=%s\n' '$RUN_ID' '$GEN' \"\$\$\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > '$LOCK_DIR/claim.d/holder'" || {
   rc=$?; echo "FEHLER: Lock nicht erworben" >&2; exit "$rc"; }
 
+
+# Der Operations-Claim wird nur freigegeben, wenn er nachweislich uns gehoert;
+# fremde Claims werden nie entfernt. Die Sperre selbst bleibt bestehen.
+release_claim() {
+  "${SSH[@]}" "$LOCK_GUARD; rm -f '$LOCK_DIR/claim.d/holder'; rmdir '$LOCK_DIR/claim.d'" >/dev/null 2>&1 \
+    || echo "FEHLER: Operations-Claim konnte nicht freigegeben werden" >&2
+}
 
 stop_accepted=0; start_attempted=0; swapped=0
 cleanup() {
@@ -207,7 +237,7 @@ cleanup() {
         return "$rc"
       fi
     fi
-    "${SSH[@]}" "$LOCK_GUARD; rm -f '$LOCK_DIR/owner' '$LOCK_DIR/claim'; rmdir '$LOCK_DIR'" >/dev/null 2>&1 || echo "FEHLER: Lock bleibt bestehen" >&2
+    "${SSH[@]}" "$LOCK_GUARD; rm -f '$LOCK_DIR/owner' '$LOCK_DIR/gen' '$LOCK_DIR/claim.d/holder'; rmdir '$LOCK_DIR/claim.d' 2>/dev/null; rmdir '$LOCK_DIR'" >/dev/null 2>&1 || echo "FEHLER: Lock bleibt bestehen" >&2
   else
     echo "FEHLER: Dateien getauscht; Rollback nur ueber rollback_stage_a.sh (Token $RUN_ID)" >&2
   fi
@@ -317,10 +347,12 @@ sleep 45
 logs=$("${SSH[@]}" "$LOCK_GUARD; ha core logs") || { echo "FEHLER: Logs nicht lesbar" >&2; exit 1; }
 if printf '%s\n' "$logs" | grep -iE '(ERROR|CRITICAL).*kinetic_voice_router|kinetic_voice_router.*(error|traceback)|error setting up entry Kinetic Voice Router' >/dev/null; then
   "${SSH[@]}" "$LOCK_GUARD; printf '%s' '$RUN_ID' > '$LOCK_DIR/installed'"
+  release_claim
   echo "FEHLER: Router-Initialisierung im Log auffaellig; Rollback vorbereiten" >&2
   exit 1
 fi
 "${SSH[@]}" "$LOCK_GUARD; printf '%s' '$RUN_ID' > '$LOCK_DIR/installed'"
+release_claim
 trap - EXIT
 echo "INSTALLED_UNVERIFIED: Exit 10. Lock bleibt bis 'install_stage_a.sh --settle $RUN_ID'."
 exit 10

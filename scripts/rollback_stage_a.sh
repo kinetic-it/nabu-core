@@ -156,35 +156,76 @@ verify_all() {
   return 0
 }
 
-# --- K1/K2: Sperrvertrag mit exklusiver Behauptung -------------------------
-claim_owner_record() {
-  claim_path="$1"; claim_kind="$2"
-  ( set -C; printf '%s %s %s %s\n' "$claim_kind" "$TOKEN" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$claim_path" ) 2>/dev/null
+# --- K1/K2: ein gemeinsamer, atomar erworbener Operations-Claim ------------
+# Settle (install_stage_a.sh --settle) und Rollback erwerben denselben Claim mit
+# mkdir. Der Kernel entscheidet, wer ihn bekommt; es gibt keine Pruefung, die
+# zwischen Feststellung und Erzeugung durch ein Fenster passierbar waere.
+CLAIM_DIR="$LOCK/claim.d"
+CLAIM_HELD=0
+claim_acquire() {
+  op="$1"
+  mkdir "$CLAIM_DIR" 2>/dev/null || return 1
+  if ! printf 'op=%s token=%s gen=%s pid=%s at=%s\n' "$op" "$TOKEN" "$GEN" "$$" \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$CLAIM_DIR/holder"; then
+    rmdir "$CLAIM_DIR" 2>/dev/null || true
+    return 1
+  fi
+  CLAIM_HELD=1
+  return 0
+}
+claim_is_ours() {
+  op="$1"
+  [ -f "$CLAIM_DIR/holder" ] || return 1
+  grep -q "^op=$op token=$TOKEN gen=$GEN pid=$$ " "$CLAIM_DIR/holder"
+}
+claim_release() {
+  claim_is_ours rollback || return 0
+  rm -f "$CLAIM_DIR/holder"
+  rmdir "$CLAIM_DIR" 2>/dev/null || true
+  CLAIM_HELD=0
+  return 0
 }
 lock_acquire() {
+  GEN=""
   if [ -d "$LOCK" ]; then
     test -f "$LOCK/owner" || { echo 'FEHLER: Sperre ohne Besitzerdatei' >&2; return 1; }
     [ "$(cat "$LOCK/owner")" = "$TOKEN" ] || { echo 'FEHLER: Sperre gehoert einem anderen Lauf' >&2; return 1; }
-    test -f "$LOCK/installed" || { echo 'FEHLER: Sperre ohne installed-Marke; Installation nicht abgeschlossen' >&2; return 1; }
-    test ! -e "$LOCK/claim.rollback" || { echo 'FEHLER: Rollback bereits beantragt (Behauptung vorhanden)' >&2; return 1; }
-    # K2: ein laufendes Settle hat seine eigene Behauptung gesetzt; dann darf
-    # kein Rollback dieselbe Sperre uebernehmen.
-    test ! -e "$LOCK/claim.settle" || { echo 'FEHLER: Settle laeuft (Behauptung vorhanden)' >&2; return 1; }
-    claim_owner_record "$LOCK/claim.rollback" rollback || { echo 'FEHLER: Rollback-Behauptung nicht exklusiv erwerbbar' >&2; return 1; }
+    GEN=$(cat "$LOCK/gen" 2>/dev/null || echo '')
+    claim_acquire rollback || {
+      echo 'FEHLER: Operations-Claim belegt (Installation, Settle oder fremder Rollback laeuft)' >&2
+      return 1
+    }
+    # Revalidierung nach dem atomaren Erwerb: Besitzer, Generation und die
+    # installed-Marke muessen noch stimmen. Alles andere ist fail-closed.
+    if [ "$(cat "$LOCK/owner" 2>/dev/null || echo)" != "$TOKEN" ] \
+       || [ "$(cat "$LOCK/gen" 2>/dev/null || echo)" != "$GEN" ] \
+       || [ ! -f "$LOCK/installed" ]; then
+      claim_release
+      echo 'FEHLER: Sperrzustand nach Claim-Erwerb unerwartet; Rollback verweigert' >&2
+      return 1
+    fi
+    claim_is_ours rollback || { echo 'FEHLER: Claim nicht mehr unser; Rollback verweigert' >&2; return 1; }
     LOCK_MODE=takeover
     return 0
   fi
   grep -q "^$TOKEN settled " "$BACKUP_ROOT/settled.log" 2>/dev/null || { echo "FEHLER: weder Sperre noch Settle-Nachweis fuer $TOKEN" >&2; return 1; }
+  # Post-Settle-Rollback: die Sperre wurde beim Settle atomar entfernt, hier
+  # wird sie neu erzeugt. Scheitert der Claim, bleibt sie stehen - fremde
+  # Claims werden nie entfernt.
   mkdir "$LOCK" 2>/dev/null || { echo 'FEHLER: Sperre nicht exklusiv erwerbbar' >&2; return 1; }
   printf '%s' "$TOKEN" > "$LOCK/owner"
-  # K2: ein Settle, das zwischen Settle-Nachweis und mkdir startet, legt seine
-  # Behauptung an; der Rollback gibt die Sperre dann wieder frei.
-  if [ -e "$LOCK/claim.settle" ]; then
-    rm -rf "$LOCK"
-    echo 'FEHLER: Settle laeuft (Behauptung vorhanden)' >&2
+  GEN="$TOKEN-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  printf '%s' "$GEN" > "$LOCK/gen"
+  claim_acquire rollback || {
+    echo 'FEHLER: Operations-Claim nicht erwerbbar; Sperre bleibt stehen' >&2
+    return 1
+  }
+  if [ "$(cat "$LOCK/owner" 2>/dev/null || echo)" != "$TOKEN" ] \
+     || [ "$(cat "$LOCK/gen" 2>/dev/null || echo)" != "$GEN" ]; then
+    claim_release
+    echo 'FEHLER: Sperrzustand nach Claim-Erwerb unerwartet; Rollback verweigert' >&2
     return 1
   fi
-  claim_owner_record "$LOCK/claim.rollback" rollback || { rm -rf "$LOCK"; echo 'FEHLER: Rollback-Behauptung nicht exklusiv erwerbbar' >&2; return 1; }
   LOCK_MODE=recovery
   return 0
 }
