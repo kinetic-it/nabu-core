@@ -30,7 +30,15 @@ set -euo pipefail
 for tool in timeout ssh sha256sum jq; do command -v "$tool" >/dev/null || { echo "FEHLER: $tool fehlt" >&2; exit 1; }; done
 timeout_version=$(timeout --version 2>/dev/null) || { echo "FEHLER: GNU timeout erforderlich" >&2; exit 1; }
 [[ "$timeout_version" == *"GNU coreutils"* ]] || { echo "FEHLER: GNU timeout erforderlich" >&2; exit 1; }
-[[ "${1:-}" = --confirmed-failure ]] || { echo 'FEHLER: bestaetigter Fehler erforderlich (--confirmed-failure)' >&2; exit 1; }
+MODE=rollback
+# --recover ist der autorisierte Weg nach einem unterbrochenen Installer
+# (Teiltausch). Er verlangt nachgewiesenen Stillstand und ist nie automatisch.
+if [ "${1:-}" = --recover ]; then MODE=recover; fi
+case "${1:-}" in
+  --confirmed-failure|--recover) ;;
+  *) echo 'FEHLER: bestaetigter Fehler (--confirmed-failure) oder --recover erforderlich' >&2; exit 1 ;;
+esac
+: "$MODE"
 BACKUP="${2:?backup directory required}"
 TOKEN="${3:?lock token required}"
 STAGE="${4:?stage directory required}"
@@ -91,7 +99,7 @@ ssh_run() {
   fi
 }
 
-ssh_run "BACKUP='$BACKUP' TOKEN='$TOKEN' EXPECTED='$EXPECTED' FILE_LIST='$FILE_LIST' ROLLBACK_START_WAIT='$ROLLBACK_START_WAIT' ROLLBACK_LOCK_WAIT='$ROLLBACK_LOCK_WAIT' /bin/sh -s" <<'REMOTE'
+ssh_run "MODE='$MODE' BACKUP='$BACKUP' TOKEN='$TOKEN' EXPECTED='$EXPECTED' FILE_LIST='$FILE_LIST' ROLLBACK_START_WAIT='$ROLLBACK_START_WAIT' ROLLBACK_LOCK_WAIT='$ROLLBACK_LOCK_WAIT' /bin/sh -s" <<'REMOTE'
 set -eu
 LAB_PREFIX=${HA_LAB_ROOT:-}
 CURRENT="${LAB_PREFIX}/config/custom_components/kinetic_voice_router"
@@ -136,14 +144,29 @@ verify_all() {
   done
   all_backup=1
   all_stage=1
+  unknown=0
   for f in $FILE_LIST; do
     live=$(hash_file "$CURRENT/$f")
     old=$(hash_file "$BACKUP/integration/$f")
     expected=$(expected_hash "$f")
     [ "$live" = "$old" ] || all_backup=0
     [ "$live" = "$expected" ] || all_stage=0
+    # Nur eindeutig zuordenbare Dateien sind zulaessig - auch im Recovery-Fall.
+    if [ "$live" != "$old" ] && [ "$live" != "$expected" ]; then unknown=1; fi
   done
+  [ "$unknown" -eq 0 ] || { echo "FEHLER[$verify_phase]: Live-Datei mit unbekanntem Hash; kein Tausch" >&2; return 1; }
   if [ "$all_backup" -eq 1 ]; then verify_state=already; return 0; fi
+  if [ "$all_stage" -ne 1 ] && [ "$MIXED_OK" -eq 1 ]; then
+    # Teiltausch nach unterbrochenem Installer: jede Datei ist entweder Backup
+    # oder Kandidat (oben geprueft), der Zustand ist also eindeutig gemischt.
+    [ "$(hash_file "$ENTRIES")" = "$(hash_file "$BACKUP/core.config_entries")" ] || {
+      echo "FEHLER[$verify_phase]: Optionen weichen vom gesicherten Stand ab." >&2
+      echo "Vor dem Code-Rueckbau die frueheren Optionen im Optionsdialog wiederherstellen; core.config_entries niemals direkt schreiben." >&2
+      return 1
+    }
+    verify_state=recovery
+    return 0
+  fi
   [ "$all_stage" -eq 1 ] || { echo "FEHLER[$verify_phase]: Live-Hashes sind weder gepruefter Kandidatenstand noch Backup; kein Tausch" >&2; return 1; }
   # K5: Optionen muessen unveraendert dem gesicherten Stand entsprechen. Sonst
   # zuerst ueber den Optionsdialog zuruecksetzen - nie core.config_entries direkt.
@@ -161,6 +184,7 @@ verify_all() {
 # mkdir. Der Kernel entscheidet, wer ihn bekommt; es gibt keine Pruefung, die
 # zwischen Feststellung und Erzeugung durch ein Fenster passierbar waere.
 CLAIM_DIR="$LOCK/claim.d"
+MIXED_OK=0
 CLAIM_HELD=0
 claim_acquire() {
   op="$1"
@@ -230,14 +254,77 @@ lock_acquire() {
   return 0
 }
 
-# --- Pruefung 1: vor dem Sperrerwerb (rein lesend, ohne HA-Aufruf) ---------
-verify_all pre-lock
-if [ "$verify_state" = already ]; then
-  echo "ALREADY_ROLLED_BACK: benannte Dateien entsprechen dem geprueften Backup; keine HA-Aktion."
-  exit 0
-fi
+# --- Recovery nach unterbrochenem Installer (nur mit --recover) -------------
+# Uebernommen wird nur, wenn der urspruengliche Lauf nachweislich steht: Holder
+# mit passender Generation, PID nicht mehr lebend, Lebenszeichen alt genug.
+# Fremde oder moeglicherweise aktive Claims bleiben unangetastet.
+RECOVERY_STALE_SECONDS="${RECOVERY_STALE_SECONDS:-120}"
+recovery_preconditions() {
+  test -d "$LOCK" || { echo 'FEHLER: keine Sperre vorhanden; Recovery nicht erforderlich' >&2; return 1; }
+  test -f "$LOCK/gen" || { echo 'FEHLER: Sperre ohne Generation' >&2; return 1; }
+  test -d "$LOCK/claim.d" || { echo 'FEHLER: kein Operations-Claim; Recovery nur nach unterbrochenem Lauf' >&2; return 1; }
+  test -f "$LOCK/claim.d/holder" || { echo 'FEHLER: Claim ohne Besitzerdaten' >&2; return 1; }
+  holder=$(cat "$LOCK/claim.d/holder")
+  holder_gen=$(printf '%s\n' "$holder" | tr ' ' '\n' | sed -n 's/^gen=//p')
+  holder_pid=$(printf '%s\n' "$holder" | tr ' ' '\n' | sed -n 's/^pid=//p')
+  holder_op=$(printf '%s\n' "$holder" | tr ' ' '\n' | sed -n 's/^op=//p')
+  [ "$holder_gen" = "$(cat "$LOCK/gen")" ] || { echo 'FEHLER: Claim-Generation passt nicht zur Sperre' >&2; return 1; }
+  if [ -n "$holder_pid" ] && kill -0 "$holder_pid" 2>/dev/null; then
+    echo "FEHLER: urspruenglicher Lauf lebt noch (PID $holder_pid); keine Uebernahme" >&2
+    return 1
+  fi
+  hb="$BACKUP/heartbeat"
+  test -f "$hb" || { echo 'FEHLER: kein Lebenszeichen vorhanden; Stillstand nicht belegbar' >&2; return 1; }
+  # POSIX-sh (dash auf dem Ziel): kein (( )), deshalb explizite Arithmetik.
+  now=$(date -u +%s)
+  mt=$(stat -c %Y "$hb" 2>/dev/null || echo 0)
+  age=$(( now - mt ))
+  [ "$age" -ge "$RECOVERY_STALE_SECONDS" ] || {
+    echo "FEHLER: Lebenszeichen ist frisch (${age}s); Lauf gilt nicht als stillgelegt" >&2
+    return 1
+  }
+  ss="$BACKUP/swap-state"
+  if [ -f "$ss" ] && [ "$(cat "$ss")" = complete ]; then
+    echo 'FEHLER: Tausch war vollstaendig; dafuer ist der regulaere Rollback zustaendig' >&2
+    return 1
+  fi
+  echo "RECOVERY_PRECONDITIONS_OK: op=$holder_op pid=$holder_pid stillstand=${age}s"
+  return 0
+}
+recover_lock() {
+  GEN=$(cat "$LOCK/gen")
+  stale="$LOCK/claim.d.stale-$holder_pid-$now"
+  mv "$LOCK/claim.d" "$stale" || { echo 'FEHLER: Claim nicht uebernehmbar' >&2; return 1; }
+  if ! mkdir "$LOCK/claim.d"; then
+    echo 'FEHLER: Claim nach Uebernahme nicht exklusiv erwerbbar; Zustand unklar' >&2
+    return 1
+  fi
+  printf 'op=recover token=%s gen=%s pid=%s at=%s\n' "$TOKEN" "$GEN" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOCK/claim.d/holder"
+  CLAIM_HELD=1
+  claim_is_ours recover || { echo 'FEHLER: Claim nach Uebernahme nicht unser' >&2; return 1; }
+  LOCK_MODE=recovery
+  echo "RECOVERY_LOCK_TAKEN: alter Claim gesichert unter $(basename "$stale")"
+  return 0
+}
 
-lock_acquire || exit 1
+# --- Pruefung 1: vor dem Sperrerwerb (rein lesend, ohne HA-Aufruf) ---------
+if [ "$MODE" = recover ]; then
+  MIXED_OK=1
+  verify_all pre-lock
+  if [ "$verify_state" = already ]; then
+    echo "ALREADY_ROLLED_BACK: benannte Dateien entsprechen dem geprueften Backup; keine HA-Aktion."
+    exit 0
+  fi
+  recovery_preconditions || exit 1
+  recover_lock || exit 1
+else
+  verify_all pre-lock
+  if [ "$verify_state" = already ]; then
+    echo "ALREADY_ROLLED_BACK: benannte Dateien entsprechen dem geprueften Backup; keine HA-Aktion."
+    exit 0
+  fi
+  lock_acquire || exit 1
+fi
 
 # --- K3: Pruefung 2 direkt nach dem Sperrerwerb ----------------------------
 verify_all post-lock || exit 1
@@ -246,7 +333,15 @@ before_data=$(data_digest)
 before_other=$(other_digest)
 # Erst jetzt, nach Sperrerwerb und Revalidierung, wird der Dienst beobachtet.
 was_running=0
-if running_guard; then was_running=1; fi
+if [ "$MODE" = recover ]; then
+  core_stats=$(ha core stats --no-progress --raw-json 2>/dev/null || echo '')
+  if printf '%s' "$core_stats" | jq -e '.result == "ok"' >/dev/null 2>&1; then
+    was_running=1
+  elif ! printf '%s' "$core_stats" | jq -e '.result == "error" and .error_key == "homeassistant_not_running_error"' >/dev/null 2>&1; then
+    echo 'FEHLER: Core-Zustand unklar; Recovery bricht ab, Sperre bleibt' >&2
+    exit 1
+  fi
+elif running_guard; then was_running=1; fi
 
 stopped_by_us=0
 started=0

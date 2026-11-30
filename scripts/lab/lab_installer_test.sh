@@ -136,7 +136,7 @@ PYFAIL
 bash -n "$FAILER" || echo "  (Variantensyntax)"
 rc=$(run_case "$ROOT" "$FAILER")
 expect "Exitcode (1 = Fehler)" "$rc" "1"
-check "Meldung nennt den Tausch" grep -q "Dateien getauscht" "$ROOT/install.log"
+check "Meldung nennt den Tausch" grep -q "Tausch begonnen oder unklar" "$ROOT/install.log"
 check "kein falsches 'Abbruch vor Tausch'" bash -c "! grep -q 'Hinweis: Core nach Abbruch wieder gestartet' '$ROOT/install.log'"
 check "Dateien sind getauscht" cmp -s "$ROOT/$CURRENT_REL/nabu_core/scheduler.py" "$STAGE_SRC/nabu_core/scheduler.py"
 check "Lock bleibt nach Tausch" test -f "$ROOT/config/backups/nabu-stage-a.lock/owner"

@@ -220,14 +220,32 @@ release_claim() {
     || echo "FEHLER: Operations-Claim konnte nicht freigegeben werden" >&2
 }
 
-stop_accepted=0; start_attempted=0; swapped=0
+# Lebenszeichen des Laufs: die Recovery verlangt nachgewiesenen Stillstand.
+beat() {
+  "${SSH[@]}" "mkdir -p '$BACKUP_ROOT/$RUN_ID'; touch '$BACKUP_ROOT/$RUN_ID/heartbeat'" >/dev/null 2>&1 || true
+}
+
+stop_accepted=0; start_attempted=0
 cleanup() {
   rc=$?
   trap - EXIT
   case "$rc" in 124|137|255)
     echo "FEHLER: SSH-Ergebnis unklar; Lock bleibt, keine konkurrierende Recovery" >&2
     return "$rc" ;; esac
-  if [ "$swapped" -eq 0 ]; then
+  # Massgeblich ist der Zustand auf dem Ziel, nicht die lokale Annahme: nur wenn
+  # nachweislich keine Datei angefasst wurde (keine Tauschmarke, keine .r32.new-
+  # Reste), darf gestartet und die Sperre freigegeben werden. Alles andere ist
+  # fail-closed.
+  # Zusaetzlich: stimmt der Live-Bestand noch mit der Baseline nach dem
+  # Sperrerwerb ueberein, wurde nachweislich keine Datei ersetzt - dann ist ein
+  # Neustart zulaessig (z. B. bei einem reinen Kopierfehler).
+  swap_seen=$("${SSH[@]}" "printf '%s\n' \"\$(cat '$BACKUP_ROOT/$RUN_ID/swap-state' 2>/dev/null || echo none)\"; find '$CURRENT' -name '*.r32.new' -print -quit | wc -l; ( cd '$CURRENT' && sha256sum -c '$BACKUP_ROOT/$RUN_ID.prelock' >/dev/null 2>&1 && echo intact || echo changed )" 2>/dev/null || printf 'unreadable\n1\nchanged')
+  swap_state=$(printf '%s\n' "$swap_seen" | sed -n 1p)
+  swap_residue=$(printf '%s\n' "$swap_seen" | sed -n 2p)
+  [ -n "$swap_state" ] || swap_state=unreadable
+  swap_baseline=$(printf '%s\n' "$swap_seen" | sed -n 3p)
+  case "$swap_residue" in ''|*[!0-9]*) swap_residue=1 ;; esac
+  if { [ "$swap_state" = none ] && [ "$swap_residue" -eq 0 ]; } || [ "$swap_baseline" = intact ]; then
     # Nichts getauscht, aber vielleicht gestoppt: Dienst wieder in Betrieb nehmen.
     if [ "$stop_accepted" -eq 1 ] && [ "$start_attempted" -eq 0 ]; then
       if "${SSH[@]}" "$LOCK_GUARD; $RUNNING_GUARD || ha core start"; then
@@ -239,7 +257,11 @@ cleanup() {
     fi
     "${SSH[@]}" "$LOCK_GUARD; rm -f '$LOCK_DIR/owner' '$LOCK_DIR/gen' '$LOCK_DIR/claim.d/holder'; rmdir '$LOCK_DIR/claim.d' 2>/dev/null; rmdir '$LOCK_DIR'" >/dev/null 2>&1 || echo "FEHLER: Lock bleibt bestehen" >&2
   else
-    echo "FEHLER: Dateien getauscht; Rollback nur ueber rollback_stage_a.sh (Token $RUN_ID)" >&2
+    # Konservativ: sobald der Tausch beginnen konnte, wird weder gestartet noch
+    # die Sperre freigegeben - auch wenn unklar ist, wie weit der Tausch kam.
+    "${SSH[@]}" "printf '%s' 'partial' > '$BACKUP_ROOT/$RUN_ID/swap-state'" >/dev/null 2>&1 || true
+    echo "FEHLER: Tausch begonnen oder unklar; kein automatischer Core-Start, Sperre bleibt." >&2
+    echo "Recovery nach Stillstand: rollback_stage_a.sh --recover /config/backups/nabu-stage-a/$RUN_ID $RUN_ID <STAGE>" >&2
   fi
   return "$rc"
 }
@@ -264,6 +286,7 @@ tar -C "$STAGE" -c . | "${SSH[@]}" "$LOCK_GUARD; set -eu
 echo "== HA stoppen =="
 "${SSH[@]}" "$LOCK_GUARD; ha core stop"
 stop_accepted=1
+beat
 for _ in 1 2 3 4 5 6 7 8; do
   if "${SSH[@]}" "$LOCK_GUARD; $STOP_GUARD"; then break; fi
   sleep 2
@@ -301,6 +324,9 @@ echo "== Vollbackup ausserhalb custom_components (nach bestaetigtem Stop) =="
   test -s SHA256SUMS"
 echo "BACKUP=$BACKUP_ROOT/$RUN_ID"
 
+# Konservativ: ab hier gilt jeder Abbruch als "Tausch moeglich" - auch wenn
+# die Umbenennung erst in der SSH-Sitzung beginnt.
+beat
 echo "== Dateien tauschen (${#FILES[@]} Dateien) =="
 # Erst alle als .r32.new ablegen und einzeln pruefen, dann in einem Zug
 # umbenennen: ein Fehler beim Kopieren hinterlaesst so keinen halben Tausch (R19).
@@ -311,6 +337,9 @@ echo "== Dateien tauschen (${#FILES[@]} Dateien) =="
   ( cd '$CURRENT' && sha256sum -c '$BACKUP_ROOT/$RUN_ID.prelock' >/dev/null ) || { echo 'FEHLER: Live-Bestand weicht von der Baseline nach dem Sperrerwerb ab; kein Tausch' >&2; exit 1; }
   test -s '$BACKUP_ROOT/$RUN_ID/db-snapshot.txt'
   test -s '$BACKUP_ROOT/$RUN_ID/SHA256SUMS'
+
+  # Konservativ: der Tausch gilt als begonnen, bevor die erste Datei ersetzt wird.
+  echo armed > '$BACKUP_ROOT/$RUN_ID/swap-state'
   stage='$BACKUP_ROOT/$RUN_ID/stage'
   live='$CURRENT'
   for f in $FILE_LIST; do
@@ -321,7 +350,6 @@ echo "== Dateien tauschen (${#FILES[@]} Dateien) =="
   for f in $FILE_LIST; do
     mv \"\$live/\$f.r32.new\" \"\$live/\$f\"
   done"
-swapped=1
 
 "${SSH[@]}" "$LOCK_GUARD; set -eu
   stage='$BACKUP_ROOT/$RUN_ID/stage'
@@ -338,6 +366,9 @@ swapped=1
   diff -q '$CURRENT/manifest.json' '$BACKUP_ROOT/$RUN_ID/integration/manifest.json'
   diff -q '$CURRENT/const.py' '$BACKUP_ROOT/$RUN_ID/integration/const.py'
   diff -q /config/.storage/core.config_entries '$BACKUP_ROOT/$RUN_ID/core.config_entries'"
+
+"${SSH[@]}" "echo complete > '$BACKUP_ROOT/$RUN_ID/swap-state'"
+beat
 
 echo "== HA starten =="
 start_attempted=1
