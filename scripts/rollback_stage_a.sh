@@ -30,21 +30,28 @@ set -euo pipefail
 for tool in timeout ssh sha256sum jq; do command -v "$tool" >/dev/null || { echo "FEHLER: $tool fehlt" >&2; exit 1; }; done
 timeout_version=$(timeout --version 2>/dev/null) || { echo "FEHLER: GNU timeout erforderlich" >&2; exit 1; }
 [[ "$timeout_version" == *"GNU coreutils"* ]] || { echo "FEHLER: GNU timeout erforderlich" >&2; exit 1; }
-MODE=rollback
-ATTEST=0
-# --recover ist der autorisierte Weg nach einem unterbrochenen Installer
-# (Teiltausch). --attest-standstill ist die ausdrueckliche Owner-Erklaerung,
-# dass kein Installer mehr laeuft - noetig, wenn der Lauf keinen
-# 'finished'-Marker geschrieben hat (Absturz, kill -9, abgerissene Verbindung).
+MODE=""
+# Modus muss ausdruecklich gewaehlt werden; widerspruechliche Angaben werden
+# abgelehnt. --attest-standstill existiert nicht mehr: fehlende Evidenz ist
+# kein Stillstandsnachweis, sondern ein BLOCKED-Fall fuer den Owner.
+POSARGS=()
 POSARGS=()
 for arg in "$@"; do
   case "$arg" in
-    --confirmed-failure) MODE=rollback ;;
-    --recover) MODE=recover ;;
-    --attest-standstill) MODE=recover; ATTEST=1 ;;
+    --confirmed-failure)
+      [ -z "$MODE" ] || { echo 'FEHLER: widerspruechliche Modusangaben' >&2; exit 1; }
+      MODE=rollback ;;
+    --recover)
+      [ -z "$MODE" ] || { echo 'FEHLER: widerspruechliche Modusangaben' >&2; exit 1; }
+      MODE=recover ;;
+    --attest-standstill)
+      echo 'FEHLER: --attest-standstill ist nicht mehr zulaessig;' >&2
+      echo 'ohne belegten Lauf-Abschluss ist die Recovery ein manueller BLOCKED-Fall.' >&2
+      exit 1 ;;
     *) POSARGS+=("$arg") ;;
   esac
 done
+[ -n "$MODE" ] || { echo 'FEHLER: Modus fehlt: --confirmed-failure oder --recover erforderlich' >&2; exit 1; }
 BACKUP="${POSARGS[0]:?backup directory required}"
 TOKEN="${POSARGS[1]:?lock token required}"
 STAGE="${POSARGS[2]:?stage directory required}"
@@ -105,7 +112,7 @@ ssh_run() {
   fi
 }
 
-ssh_run "MODE='$MODE' ATTEST='$ATTEST' BACKUP='$BACKUP' TOKEN='$TOKEN' EXPECTED='$EXPECTED' FILE_LIST='$FILE_LIST' ROLLBACK_START_WAIT='$ROLLBACK_START_WAIT' ROLLBACK_LOCK_WAIT='$ROLLBACK_LOCK_WAIT' /bin/sh -s" <<'REMOTE'
+ssh_run "MODE='$MODE' BACKUP='$BACKUP' TOKEN='$TOKEN' EXPECTED='$EXPECTED' FILE_LIST='$FILE_LIST' ROLLBACK_START_WAIT='$ROLLBACK_START_WAIT' ROLLBACK_LOCK_WAIT='$ROLLBACK_LOCK_WAIT' /bin/sh -s" <<'REMOTE'
 set -eu
 LAB_PREFIX=${HA_LAB_ROOT:-}
 CURRENT="${LAB_PREFIX}/config/custom_components/kinetic_voice_router"
@@ -284,34 +291,32 @@ recovery_preconditions() {
     install|settle|rollback) ;;
     *) echo "FEHLER: unbekannte Operationsart im Claim: $holder_op" >&2; return 1 ;;
   esac
-  # Lauf-Lebenszyklus statt Zeitheuristik.
+  # Lauf-Abschluss statt Zeitheuristik. Gueltig ist nur ein Abschlussmarker,
+  # der zur beanspruchten Generation und zum Token gehoert. Fehlt er, ist der
+  # Zustand unklar - dann wird nicht uebernommen.
   rs="$BACKUP/run.state"
   runstate=unbekannt
-  [ -f "$rs" ] && runstate=$(sed -n 1p "$rs" | awk '{print $1}')
-  if [ "$runstate" = finished ]; then
-    echo "RECOVERY_LIFECYCLE: Lauf hat sich regulaer beendet ($(cat "$rs"))"
-  else
-    [ "$ATTEST" = 1 ] || {
-      echo "FEHLER: Stillstand nicht belegt (run.state=$runstate)." >&2
-      echo 'Der Lauf hat keinen finished-Marker geschrieben; ein Ende der SSH-Shell' >&2
-      echo 'belegt keinen Stillstand. Manueller Pfad:' >&2
-      echo '  1) pruefen, dass weder Installer noch Settle laufen' >&2
-      echo "  2) rollback_stage_a.sh --recover --attest-standstill $BACKUP $TOKEN <STAGE>" >&2
-      return 1
-    }
-    hb="$BACKUP/heartbeat"
-    now=$(date -u +%s)
-    if [ -f "$hb" ]; then
-      mt=$(stat -c %Y "$hb" 2>/dev/null || echo 0); age=$(( now - mt ))
-    else
-      age=$RECOVERY_STALE_SECONDS
-    fi
-    [ "$age" -ge "$RECOVERY_STALE_SECONDS" ] || {
-      echo "FEHLER: Lebenszeichen ist frisch (${age}s); Attestierung passt nicht zum Zustand" >&2
-      return 1
-    }
-    echo "HINWEIS: Standstill durch Owner attestiert (run.state=$runstate, heartbeat=${age}s)"
+  if [ -f "$rs" ]; then runstate=$(sed -n 1p "$rs" | awk '{print $1}'); fi
+  rs_gen=$(sed -n 1p "$rs" 2>/dev/null | tr ' ' '\n' | sed -n 's/^gen=//p')
+  rs_tok=$(sed -n 1p "$rs" 2>/dev/null | tr ' ' '\n' | sed -n 's/^token=//p')
+  if [ "$runstate" != finished ]; then
+    echo "FEHLER: Stillstand nicht belegt (run.state=$runstate); Recovery BLOCKED." >&2
+    echo 'Ein Timeout, Verbindungsabbruch oder fehlender Abschlussmarker ist kein' >&2
+    echo 'Stillstandsnachweis. Manuell zu klaeren, dann bewusst entscheiden:' >&2
+    echo "  1) laeuft der Lauf noch? ps auf $HA_TARGET, Heartbeat '$BACKUP/heartbeat', Log pruefen" >&2
+    echo "  2) Dateien gegen '$BACKUP/SHA256SUMS' und '$STAGE/SHA256SUMS' pruefen" >&2
+    echo "  3) Sperre '$LOCK' und Claim '$LOCK/claim.d/holder' nur nach eigener Entscheidung raeumen" >&2
+    return 1
   fi
+  [ "$rs_gen" = "$holder_gen" ] || {
+    echo "FEHLER: Abschlussmarker gehoert zu einer anderen Generation ($rs_gen)" >&2
+    return 1
+  }
+  [ "$rs_tok" = "$TOKEN" ] || {
+    echo "FEHLER: Abschlussmarker gehoert zu einem anderen Token ($rs_tok)" >&2
+    return 1
+  }
+  echo "RECOVERY_LIFECYCLE: Lauf abgeschlossen ($(cat "$rs"))"
   ss="$BACKUP/swap-state"
   if [ -f "$ss" ] && [ "$(cat "$ss")" = complete ]; then
     echo 'FEHLER: Tausch war vollstaendig; dafuer ist der regulaere Rollback zustaendig' >&2

@@ -226,20 +226,27 @@ beat() {
   "${SSH[@]}" "mkdir -p '$BACKUP_ROOT/$RUN_ID'; touch '$BACKUP_ROOT/$RUN_ID/heartbeat'" >/dev/null 2>&1 || true
 }
 
-# Lauf-Lebenszyklus: 'active' steht vor dem Sperrerwerb, 'finished' auf jedem
-# geordneten Ausstieg. Nur 'finished' belegt, dass der Lauf selbst vorbei ist -
-# weder eine abgelaufene Zeitspanne noch das Ende einer einzelnen SSH-Shell.
+# Lauf-Lebenszyklus. 'active' steht vor dem Sperrerwerb. Geschrieben wird ein
+# ABSCHLUSS nur, wenn der Ausgang feststeht und der Lauf fertig aufgeraeumt hat:
+#   finished <rc> gen=<gen> token=<run-id>
+# Timeout, Verbindungsabbruch oder unklare Rueckmeldung erzeugen KEINEN
+# Abschlussmarker, sondern 'unknown' - daraus laesst sich kein Stillstand
+# ableiten. Marker sind an Generation und Token gebunden, damit ein Marker
+# eines anderen Laufs nicht als Beleg dient.
 finish_run() {
-  "${SSH[@]}" "mkdir -p '$BACKUP_ROOT/$RUN_ID'; echo finished \"$1\" \"\$(date -u +%s)\" > '$BACKUP_ROOT/$RUN_ID/run.state'" >/dev/null 2>&1 || true
+  "${SSH[@]}" "mkdir -p '$BACKUP_ROOT/$RUN_ID'; echo finished $1 gen=$GEN token=$RUN_ID > '$BACKUP_ROOT/$RUN_ID/run.state'" >/dev/null 2>&1 || true
+}
+mark_unknown() {
+  "${SSH[@]}" "mkdir -p '$BACKUP_ROOT/$RUN_ID'; echo unknown $1 gen=$GEN token=$RUN_ID > '$BACKUP_ROOT/$RUN_ID/run.state'" >/dev/null 2>&1 || true
 }
 
 stop_accepted=0; start_attempted=0
 cleanup() {
   rc=$?
   trap - EXIT
-  finish_run "$rc"
   case "$rc" in 124|137|255)
-    echo "FEHLER: SSH-Ergebnis unklar; Lock bleibt, keine konkurrierende Recovery" >&2
+    mark_unknown "$rc"
+    echo "FEHLER: SSH-Ergebnis unklar; Lock bleibt, kein Abschlussmarker" >&2
     return "$rc" ;; esac
   # Massgeblich ist der Zustand auf dem Ziel, nicht die lokale Annahme: nur wenn
   # nachweislich keine Datei angefasst wurde (keine Tauschmarke, keine .r32.new-
@@ -260,7 +267,8 @@ cleanup() {
       if "${SSH[@]}" "$LOCK_GUARD; $RUNNING_GUARD || ha core start"; then
         echo "Hinweis: Core nach Abbruch wieder gestartet (unbestaetigt, bitte pruefen)." >&2
       else
-        echo "FEHLER: Core nicht bestaetigt gestartet; Lock bleibt." >&2
+        mark_unknown "$rc"
+        echo "FEHLER: Core nicht bestaetigt gestartet; Lock bleibt, kein Abschlussmarker." >&2
         return "$rc"
       fi
     fi
@@ -272,6 +280,8 @@ cleanup() {
     echo "FEHLER: Tausch begonnen oder unklar; kein automatischer Core-Start, Sperre bleibt." >&2
     echo "Recovery nach Stillstand: rollback_stage_a.sh --recover /config/backups/nabu-stage-a/$RUN_ID $RUN_ID <STAGE>" >&2
   fi
+  # Erst hier steht der Ausgang fest und das Aufraeumen ist durch.
+  finish_run "$rc"
   return "$rc"
 }
 trap cleanup EXIT
