@@ -211,6 +211,7 @@ LOCK_GUARD="set -eu; test -f '$LOCK_DIR/owner'; test \"\$(cat '$LOCK_DIR/owner')
   mkdir '$LOCK_DIR/claim.d'
   printf 'op=install token=%s gen=%s pid=%s at=%s\n' '$RUN_ID' '$GEN' \"\$\$\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > '$LOCK_DIR/claim.d/holder'" || {
   rc=$?; echo "FEHLER: Lock nicht erworben" >&2; exit "$rc"; }
+"${SSH[@]}" "mkdir -p '$BACKUP_ROOT/$RUN_ID'; echo active '$GEN' \"\$(date -u +%s)\" > '$BACKUP_ROOT/$RUN_ID/run.state'"
 
 
 # Der Operations-Claim wird nur freigegeben, wenn er nachweislich uns gehoert;
@@ -225,10 +226,18 @@ beat() {
   "${SSH[@]}" "mkdir -p '$BACKUP_ROOT/$RUN_ID'; touch '$BACKUP_ROOT/$RUN_ID/heartbeat'" >/dev/null 2>&1 || true
 }
 
+# Lauf-Lebenszyklus: 'active' steht vor dem Sperrerwerb, 'finished' auf jedem
+# geordneten Ausstieg. Nur 'finished' belegt, dass der Lauf selbst vorbei ist -
+# weder eine abgelaufene Zeitspanne noch das Ende einer einzelnen SSH-Shell.
+finish_run() {
+  "${SSH[@]}" "mkdir -p '$BACKUP_ROOT/$RUN_ID'; echo finished \"$1\" \"\$(date -u +%s)\" > '$BACKUP_ROOT/$RUN_ID/run.state'" >/dev/null 2>&1 || true
+}
+
 stop_accepted=0; start_attempted=0
 cleanup() {
   rc=$?
   trap - EXIT
+  finish_run "$rc"
   case "$rc" in 124|137|255)
     echo "FEHLER: SSH-Ergebnis unklar; Lock bleibt, keine konkurrierende Recovery" >&2
     return "$rc" ;; esac
@@ -384,6 +393,7 @@ if printf '%s\n' "$logs" | grep -iE '(ERROR|CRITICAL).*kinetic_voice_router|kine
 fi
 "${SSH[@]}" "$LOCK_GUARD; printf '%s' '$RUN_ID' > '$LOCK_DIR/installed'"
 release_claim
+finish_run 10
 trap - EXIT
 echo "INSTALLED_UNVERIFIED: Exit 10. Lock bleibt bis 'install_stage_a.sh --settle $RUN_ID'."
 exit 10

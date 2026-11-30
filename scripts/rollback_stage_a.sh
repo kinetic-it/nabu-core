@@ -31,17 +31,23 @@ for tool in timeout ssh sha256sum jq; do command -v "$tool" >/dev/null || { echo
 timeout_version=$(timeout --version 2>/dev/null) || { echo "FEHLER: GNU timeout erforderlich" >&2; exit 1; }
 [[ "$timeout_version" == *"GNU coreutils"* ]] || { echo "FEHLER: GNU timeout erforderlich" >&2; exit 1; }
 MODE=rollback
+ATTEST=0
 # --recover ist der autorisierte Weg nach einem unterbrochenen Installer
-# (Teiltausch). Er verlangt nachgewiesenen Stillstand und ist nie automatisch.
-if [ "${1:-}" = --recover ]; then MODE=recover; fi
-case "${1:-}" in
-  --confirmed-failure|--recover) ;;
-  *) echo 'FEHLER: bestaetigter Fehler (--confirmed-failure) oder --recover erforderlich' >&2; exit 1 ;;
-esac
-: "$MODE"
-BACKUP="${2:?backup directory required}"
-TOKEN="${3:?lock token required}"
-STAGE="${4:?stage directory required}"
+# (Teiltausch). --attest-standstill ist die ausdrueckliche Owner-Erklaerung,
+# dass kein Installer mehr laeuft - noetig, wenn der Lauf keinen
+# 'finished'-Marker geschrieben hat (Absturz, kill -9, abgerissene Verbindung).
+POSARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --confirmed-failure) MODE=rollback ;;
+    --recover) MODE=recover ;;
+    --attest-standstill) MODE=recover; ATTEST=1 ;;
+    *) POSARGS+=("$arg") ;;
+  esac
+done
+BACKUP="${POSARGS[0]:?backup directory required}"
+TOKEN="${POSARGS[1]:?lock token required}"
+STAGE="${POSARGS[2]:?stage directory required}"
 [[ "$BACKUP" =~ ^/config/backups/nabu-stage-a/[0-9]{8}-[0-9]{6}-[0-9]+$ ]] || { echo 'FEHLER: ungueltiger Backup-Pfad' >&2; exit 1; }
 [[ "$TOKEN" =~ ^[0-9]{8}-[0-9]{6}-[0-9]+$ ]] || { echo 'FEHLER: ungueltiger Lock-Token' >&2; exit 1; }
 [[ "$BACKUP" == "/config/backups/nabu-stage-a/$TOKEN" ]] || { echo 'FEHLER: Backup-Pfad und Token gehoeren nicht zusammen' >&2; exit 1; }
@@ -99,7 +105,7 @@ ssh_run() {
   fi
 }
 
-ssh_run "MODE='$MODE' BACKUP='$BACKUP' TOKEN='$TOKEN' EXPECTED='$EXPECTED' FILE_LIST='$FILE_LIST' ROLLBACK_START_WAIT='$ROLLBACK_START_WAIT' ROLLBACK_LOCK_WAIT='$ROLLBACK_LOCK_WAIT' /bin/sh -s" <<'REMOTE'
+ssh_run "MODE='$MODE' ATTEST='$ATTEST' BACKUP='$BACKUP' TOKEN='$TOKEN' EXPECTED='$EXPECTED' FILE_LIST='$FILE_LIST' ROLLBACK_START_WAIT='$ROLLBACK_START_WAIT' ROLLBACK_LOCK_WAIT='$ROLLBACK_LOCK_WAIT' /bin/sh -s" <<'REMOTE'
 set -eu
 LAB_PREFIX=${HA_LAB_ROOT:-}
 CURRENT="${LAB_PREFIX}/config/custom_components/kinetic_voice_router"
@@ -255,10 +261,13 @@ lock_acquire() {
 }
 
 # --- Recovery nach unterbrochenem Installer (nur mit --recover) -------------
-# Uebernommen wird nur, wenn der urspruengliche Lauf nachweislich steht: Holder
-# mit passender Generation, PID nicht mehr lebend, Lebenszeichen alt genug.
-# Fremde oder moeglicherweise aktive Claims bleiben unangetastet.
+# Stillstand wird NICHT aus einer Zeitspanne oder dem Ende einer einzelnen
+# SSH-Shell gefolgert: der Installer schreibt 'active' beim Sperrerwerb und
+# 'finished' auf jedem geordneten Ausstieg. Fehlt 'finished' (Absturz, kill -9,
+# abgerissene Verbindung), ist der Zustand unklar und die Uebernahme nur mit
+# ausdruecklicher Owner-Attestierung zulaessig.
 RECOVERY_STALE_SECONDS="${RECOVERY_STALE_SECONDS:-120}"
+holder=""
 recovery_preconditions() {
   test -d "$LOCK" || { echo 'FEHLER: keine Sperre vorhanden; Recovery nicht erforderlich' >&2; return 1; }
   test -f "$LOCK/gen" || { echo 'FEHLER: Sperre ohne Generation' >&2; return 1; }
@@ -266,44 +275,89 @@ recovery_preconditions() {
   test -f "$LOCK/claim.d/holder" || { echo 'FEHLER: Claim ohne Besitzerdaten' >&2; return 1; }
   holder=$(cat "$LOCK/claim.d/holder")
   holder_gen=$(printf '%s\n' "$holder" | tr ' ' '\n' | sed -n 's/^gen=//p')
-  holder_pid=$(printf '%s\n' "$holder" | tr ' ' '\n' | sed -n 's/^pid=//p')
+  holder_tok=$(printf '%s\n' "$holder" | tr ' ' '\n' | sed -n 's/^token=//p')
   holder_op=$(printf '%s\n' "$holder" | tr ' ' '\n' | sed -n 's/^op=//p')
-  [ "$holder_gen" = "$(cat "$LOCK/gen")" ] || { echo 'FEHLER: Claim-Generation passt nicht zur Sperre' >&2; return 1; }
-  if [ -n "$holder_pid" ] && kill -0 "$holder_pid" 2>/dev/null; then
-    echo "FEHLER: urspruenglicher Lauf lebt noch (PID $holder_pid); keine Uebernahme" >&2
-    return 1
+  # Eigentuemer, Token, Operationsart und Generation muessen eindeutig passen.
+  [ "$(cat "$LOCK/gen")" = "$holder_gen" ] || { echo 'FEHLER: Claim-Generation passt nicht zur Sperre' >&2; return 1; }
+  [ "$holder_tok" = "$TOKEN" ] || { echo 'FEHLER: Claim gehoert einem anderen Token' >&2; return 1; }
+  case "$holder_op" in
+    install|settle|rollback) ;;
+    *) echo "FEHLER: unbekannte Operationsart im Claim: $holder_op" >&2; return 1 ;;
+  esac
+  # Lauf-Lebenszyklus statt Zeitheuristik.
+  rs="$BACKUP/run.state"
+  runstate=unbekannt
+  [ -f "$rs" ] && runstate=$(sed -n 1p "$rs" | awk '{print $1}')
+  if [ "$runstate" = finished ]; then
+    echo "RECOVERY_LIFECYCLE: Lauf hat sich regulaer beendet ($(cat "$rs"))"
+  else
+    [ "$ATTEST" = 1 ] || {
+      echo "FEHLER: Stillstand nicht belegt (run.state=$runstate)." >&2
+      echo 'Der Lauf hat keinen finished-Marker geschrieben; ein Ende der SSH-Shell' >&2
+      echo 'belegt keinen Stillstand. Manueller Pfad:' >&2
+      echo '  1) pruefen, dass weder Installer noch Settle laufen' >&2
+      echo "  2) rollback_stage_a.sh --recover --attest-standstill $BACKUP $TOKEN <STAGE>" >&2
+      return 1
+    }
+    hb="$BACKUP/heartbeat"
+    now=$(date -u +%s)
+    if [ -f "$hb" ]; then
+      mt=$(stat -c %Y "$hb" 2>/dev/null || echo 0); age=$(( now - mt ))
+    else
+      age=$RECOVERY_STALE_SECONDS
+    fi
+    [ "$age" -ge "$RECOVERY_STALE_SECONDS" ] || {
+      echo "FEHLER: Lebenszeichen ist frisch (${age}s); Attestierung passt nicht zum Zustand" >&2
+      return 1
+    }
+    echo "HINWEIS: Standstill durch Owner attestiert (run.state=$runstate, heartbeat=${age}s)"
   fi
-  hb="$BACKUP/heartbeat"
-  test -f "$hb" || { echo 'FEHLER: kein Lebenszeichen vorhanden; Stillstand nicht belegbar' >&2; return 1; }
-  # POSIX-sh (dash auf dem Ziel): kein (( )), deshalb explizite Arithmetik.
-  now=$(date -u +%s)
-  mt=$(stat -c %Y "$hb" 2>/dev/null || echo 0)
-  age=$(( now - mt ))
-  [ "$age" -ge "$RECOVERY_STALE_SECONDS" ] || {
-    echo "FEHLER: Lebenszeichen ist frisch (${age}s); Lauf gilt nicht als stillgelegt" >&2
-    return 1
-  }
   ss="$BACKUP/swap-state"
   if [ -f "$ss" ] && [ "$(cat "$ss")" = complete ]; then
     echo 'FEHLER: Tausch war vollstaendig; dafuer ist der regulaere Rollback zustaendig' >&2
     return 1
   fi
-  echo "RECOVERY_PRECONDITIONS_OK: op=$holder_op pid=$holder_pid stillstand=${age}s"
+  echo "RECOVERY_PRECONDITIONS_OK: op=$holder_op token=$holder_tok gen=$holder_gen runstate=$runstate"
   return 0
 }
 recover_lock() {
   GEN=$(cat "$LOCK/gen")
-  stale="$LOCK/claim.d.stale-$holder_pid-$now"
-  mv "$LOCK/claim.d" "$stale" || { echo 'FEHLER: Claim nicht uebernehmbar' >&2; return 1; }
-  if ! mkdir "$LOCK/claim.d"; then
-    echo 'FEHLER: Claim nach Uebernahme nicht exklusiv erwerbbar; Zustand unklar' >&2
+  # Die Uebernahme ist selbst atomar: nur ein Recovery darf sie ausfuehren
+  # (takeover.d), und der Claim bleibt durchgehend belegt - der Holder wird
+  # ersetzt, das Verzeichnis nie entfernt. Kein Fenster, in dem ein
+  # konkurrierender Erwerber mkdir gewinnen koennte.
+  mkdir "$LOCK/takeover.d" 2>/dev/null || {
+    echo 'FEHLER: andere Recovery laeuft (takeover.d belegt)' >&2
+    return 1
+  }
+  stale="$LOCK/claim.d/holder.stale-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  ( set -C; printf '%s' "$holder" > "$stale" ) 2>/dev/null || {
+    rmdir "$LOCK/takeover.d" 2>/dev/null || true
+    echo 'FEHLER: alter Claim nicht sicherbar' >&2
+    return 1
+  }
+  # Unmittelbar vor dem Ersetzen erneut lesen: hat sich der Holder geaendert,
+  # wird nicht uebernommen.
+  if [ "$(cat "$LOCK/claim.d/holder")" != "$holder" ]; then
+    rmdir "$LOCK/takeover.d" 2>/dev/null || true
+    echo 'FEHLER: Claim hat sich waehrend der Uebernahme geaendert; fail-closed' >&2
     return 1
   fi
-  printf 'op=recover token=%s gen=%s pid=%s at=%s\n' "$TOKEN" "$GEN" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOCK/claim.d/holder"
+  printf 'op=recover token=%s gen=%s pid=%s at=%s\n' "$TOKEN" "$GEN" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOCK/claim.d/holder.new"
+  mv "$LOCK/claim.d/holder.new" "$LOCK/claim.d/holder" || {
+    rmdir "$LOCK/takeover.d" 2>/dev/null || true
+    echo 'FEHLER: Holder nicht atomar ersetzbar' >&2
+    return 1
+  }
   CLAIM_HELD=1
-  claim_is_ours recover || { echo 'FEHLER: Claim nach Uebernahme nicht unser' >&2; return 1; }
+  claim_is_ours recover || {
+    rmdir "$LOCK/takeover.d" 2>/dev/null || true
+    echo 'FEHLER: Claim nach Uebernahme nicht unser; fail-closed' >&2
+    return 1
+  }
+  rmdir "$LOCK/takeover.d" 2>/dev/null || true
   LOCK_MODE=recovery
-  echo "RECOVERY_LOCK_TAKEN: alter Claim gesichert unter $(basename "$stale")"
+  echo "RECOVERY_LOCK_TAKEN: alter Claim als $(basename "$stale") gesichert"
   return 0
 }
 
