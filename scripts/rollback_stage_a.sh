@@ -145,11 +145,13 @@ running_guard() {
 # --- K3: vollstaendige Pruefung als Funktion, damit sie mehrfach laufen kann ---
 verify_all() {
   verify_phase="$1"
-  test -d "$BACKUP/integration"
-  test -s "$BACKUP/SHA256SUMS"
-  test -s "$ENTRIES"
-  test -d "$DATA"
-  test -s "$BACKUP/core.config_entries"
+  # Jede Vorbedingung nennt sich selbst: ein nacktes test unter set -e beendet
+  # die Shell ohne jede Ausgabe und macht den Abbruch unauffindbar.
+  test -d "$BACKUP/integration" || { echo "FEHLER[$verify_phase]: Backup unvollstaendig: integration/ fehlt" >&2; return 1; }
+  test -s "$BACKUP/SHA256SUMS" || { echo "FEHLER[$verify_phase]: Backup unvollstaendig: SHA256SUMS fehlt" >&2; return 1; }
+  test -s "$ENTRIES" || { echo "FEHLER[$verify_phase]: Live-Optionsstand fehlt: $ENTRIES" >&2; return 1; }
+  test -d "$DATA" || { echo "FEHLER[$verify_phase]: Datenverzeichnis fehlt: $DATA" >&2; return 1; }
+  test -s "$BACKUP/core.config_entries" || { echo "FEHLER[$verify_phase]: gesicherter Optionsstand fehlt" >&2; return 1; }
   ( cd "$BACKUP" && sha256sum -c SHA256SUMS >/dev/null ) || { echo "FEHLER[$verify_phase]: Backup-Hashes stimmen nicht" >&2; return 1; }
   for f in $FILE_LIST; do
     test -s "$CURRENT/$f" || { echo "FEHLER[$verify_phase]: Live-Datei fehlt: $f" >&2; return 1; }
@@ -263,7 +265,8 @@ lock_acquire() {
     echo 'FEHLER: Sperrzustand nach Claim-Erwerb unerwartet; Rollback verweigert' >&2
     return 1
   fi
-  LOCK_MODE=recovery
+  # Regulaerer Post-Settle-Rollback nach --confirmed-failure, nicht --recover.
+  LOCK_MODE=post-settle
   return 0
 }
 
@@ -304,7 +307,7 @@ recovery_preconditions() {
     echo 'Ein Timeout, Verbindungsabbruch oder fehlender Abschlussmarker ist kein' >&2
     echo 'Stillstandsnachweis. Manuell zu klaeren, dann bewusst entscheiden:' >&2
     echo "  1) laeuft der Lauf noch? ps auf $HA_TARGET, Heartbeat '$BACKUP/heartbeat', Log pruefen" >&2
-    echo "  2) Dateien gegen '$BACKUP/SHA256SUMS' und '$STAGE/SHA256SUMS' pruefen" >&2
+    echo "  2) Dateien gegen '$BACKUP/SHA256SUMS' und gegen das Stage-Manifest pruefen" >&2
     echo "  3) Sperre '$LOCK' und Claim '$LOCK/claim.d/holder' nur nach eigener Entscheidung raeumen" >&2
     return 1
   fi
@@ -369,12 +372,21 @@ recover_lock() {
 # --- Pruefung 1: vor dem Sperrerwerb (rein lesend, ohne HA-Aufruf) ---------
 if [ "$MODE" = recover ]; then
   MIXED_OK=1
+  # Reihenfolge: erst der Lauf-Lebenszyklus, dann der Backup-Bestand. Ein noch
+  # laufender Installer hat sein Vollbackup nachweislich noch nicht geschrieben;
+  # er muss deshalb als "nicht abgeschlossen" abgelehnt werden und nicht an
+  # einem fehlenden Verzeichnis scheitern.
+  have_lock=0
+  [ -d "$LOCK" ] && have_lock=1
+  if [ "$have_lock" -eq 1 ]; then
+    recovery_preconditions || exit 1
+  fi
   verify_all pre-lock
   if [ "$verify_state" = already ]; then
     echo "ALREADY_ROLLED_BACK: benannte Dateien entsprechen dem geprueften Backup; keine HA-Aktion."
     exit 0
   fi
-  recovery_preconditions || exit 1
+  [ "$have_lock" -eq 1 ] || { echo 'FEHLER: keine Sperre vorhanden; Recovery nicht erforderlich' >&2; exit 1; }
   recover_lock || exit 1
 else
   verify_all pre-lock
