@@ -41,7 +41,8 @@ jobs:
 
   integration:
     name: integration + lint (3.13)
-    runs-on: ubuntu-latest
+    # Installer safety guards require GNU coreutils timeout.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
