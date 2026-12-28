@@ -56,6 +56,13 @@ jobs:
         run: |
           python scripts/bundle_integration.py
           python scripts/bundle_integration.py --check
+      - name: Diagnose timeout provider
+        run: |
+          timeout --version || echo "timeout --version failed (exit $?)"
+          type -a timeout
+          resolved_timeout="$(readlink -f "$(command -v timeout)")"
+          printf 'Resolved timeout: %s\n' "$resolved_timeout"
+          dpkg-query -S "$resolved_timeout" || true
       - name: Core and integration tests (Home Assistant contract stubs, local fake companion)
         run: python -m pytest -q tests/nabu_core tests/ha
       - name: Lint
